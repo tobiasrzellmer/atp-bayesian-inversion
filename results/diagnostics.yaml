@@ -1,0 +1,51 @@
+crater_diameter:
+  ess: 2323.7450602773274
+  ess_ok: &id001 !!python/object/apply:numpy._core.multiarray.scalar
+  - !!python/object/apply:numpy.dtype
+    args:
+    - b1
+    - false
+    - true
+    state: !!python/tuple
+    - 3
+    - '|'
+    - null
+    - null
+    - null
+    - -1
+    - -1
+    - 0
+  - !!binary |
+    AQ==
+  rhat: 0.9760825285333226
+  rhat_ok: true
+crater_lat:
+  ess: 3200.0
+  ess_ok: true
+  rhat: 0.972973820507167
+  rhat_ok: true
+crater_lon:
+  ess: 3200.0
+  ess_ok: true
+  rhat: 1.0183320190797547
+  rhat_ok: false
+depth_factor:
+  ess: 3200.0
+  ess_ok: true
+  rhat: 0.9825149089769732
+  rhat_ok: true
+impact_angle:
+  ess: 3200.0
+  ess_ok: true
+  rhat: 0.9829838411427132
+  rhat_ok: true
+impact_azimuth:
+  ess: 2173.115378882062
+  ess_ok: *id001
+  rhat: 0.9963032032953238
+  rhat_ok: true
+log_C0:
+  ess: 1934.6276277209984
+  ess_ok: *id001
+  rhat: 0.9864308809568136
+  rhat_ok: true

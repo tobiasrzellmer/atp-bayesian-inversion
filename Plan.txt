@@ -1,0 +1,3464 @@
+# Project G: Bayesian Inversion for Australasian Tektite Source Crater Location
+## Complete Implementation Guide for Probabilistic Crater Parameter Estimation
+
+---
+
+# EXECUTIVE SUMMARY FOR AI IMPLEMENTATION
+
+## What This Project Does
+
+This project implements a Bayesian statistical framework to jointly constrain the location and characteristics of the Australasian tektite source crater using multiple independent geochemical and distributional datasets. Unlike previous approaches that analyze each dataset independently, this framework combines all available constraints into a unified probabilistic model.
+
+## Key Deliverables
+
+1. **Forward model**: Given crater parameters (latitude, longitude, impact angle, azimuth, crater diameter), predict expected values for all observables
+2. **Likelihood functions**: Quantify agreement between predictions and observations for each dataset
+3. **MCMC sampler**: Explore the posterior probability distribution over crater parameters
+4. **Posterior analysis tools**: Visualize and summarize results, compute credible intervals
+5. **Model comparison framework**: Evaluate specific hypotheses (Bolaven vs. Gulf of Tonkin vs. others)
+
+## Computational Requirements
+
+- **Hardware**: Standard workstation (8+ cores, 32+ GB RAM)
+- **Runtime**: Hours to days depending on convergence requirements
+- **Storage**: <10 GB for all data and outputs
+- **Software**: Python 3.9+, NumPy, SciPy, PyMC/emcee, Matplotlib, Cartopy
+
+## Critical Success Metrics
+
+1. MCMC chains achieve convergence (R̂ < 1.01, ESS > 1000)
+2. Posterior predictive checks show model captures observed data patterns
+3. 95% credible region for crater location is geologically meaningful (<500 km extent)
+4. Results are robust to reasonable prior variations
+
+---
+
+# PART 1: MATHEMATICAL FOUNDATIONS
+
+## 1.1 Bayes' Theorem: The Core Framework
+
+The fundamental equation governing this analysis:
+
+$$P(\boldsymbol{\theta} | \mathbf{D}) = \frac{P(\mathbf{D} | \boldsymbol{\theta}) \cdot P(\boldsymbol{\theta})}{P(\mathbf{D})}$$
+
+Where:
+- $\boldsymbol{\theta}$ = model parameters (crater location, impact geometry, etc.)
+- $\mathbf{D}$ = observed data (microtektite concentrations, geochemistry, etc.)
+- $P(\boldsymbol{\theta} | \mathbf{D})$ = **posterior**: probability of parameters given data (what we want)
+- $P(\mathbf{D} | \boldsymbol{\theta})$ = **likelihood**: probability of observing data given parameters
+- $P(\boldsymbol{\theta})$ = **prior**: probability of parameters before seeing data
+- $P(\mathbf{D})$ = **evidence**: normalizing constant (often ignored in MCMC)
+
+**For MCMC sampling, we work with the unnormalized posterior:**
+
+$$P(\boldsymbol{\theta} | \mathbf{D}) \propto P(\mathbf{D} | \boldsymbol{\theta}) \cdot P(\boldsymbol{\theta})$$
+
+Or equivalently, the **log-posterior**:
+
+$$\ln P(\boldsymbol{\theta} | \mathbf{D}) = \ln P(\mathbf{D} | \boldsymbol{\theta}) + \ln P(\boldsymbol{\theta}) + \text{const}$$
+
+## 1.2 Parameter Space Definition
+
+### 1.2.1 Primary Parameters (to be estimated)
+
+| Parameter | Symbol | Units | Physical Meaning | Expected Range |
+|-----------|--------|-------|------------------|----------------|
+| Crater latitude | $\phi_c$ | degrees | North-south position | 10°N - 25°N |
+| Crater longitude | $\lambda_c$ | degrees | East-west position | 100°E - 115°E |
+| Impact angle | $\theta$ | degrees | Angle from horizontal | 5° - 45° |
+| Impact azimuth | $\psi$ | degrees | Direction projectile came from (clockwise from N) | 270° - 360° (NW) |
+| Crater diameter | $D_c$ | km | Final crater diameter | 10 - 100 km |
+| Excavation depth factor | $f_d$ | dimensionless | Depth/diameter ratio | 0.1 - 0.3 |
+
+### 1.2.2 Derived Parameters (calculated from primary)
+
+| Parameter | Symbol | Derivation | Physical Meaning |
+|-----------|--------|------------|------------------|
+| Transient crater diameter | $D_t$ | $D_t = D_c / 1.25$ (simple craters) | Pre-collapse crater size |
+| Excavation depth | $d_{exc}$ | $d_{exc} = f_d \cdot D_t$ | Maximum depth of excavated material |
+| Impactor diameter | $D_i$ | From π-scaling (see §3.2) | Projectile size |
+| Impact energy | $E$ | $E = \frac{1}{2} m_i v^2$ | Total kinetic energy |
+
+### 1.2.3 Fixed Parameters (assumed known)
+
+| Parameter | Value | Justification |
+|-----------|-------|---------------|
+| Impact velocity | 15 km/s | Typical asteroid velocity |
+| Impactor density | 3000 kg/m³ | Chondritic |
+| Target density | 2500 kg/m³ | Sedimentary |
+| Gravitational acceleration | 9.81 m/s² | Earth surface |
+
+## 1.3 The Forward Model Concept
+
+The forward model predicts observables from parameters:
+
+$$\hat{\mathbf{D}} = F(\boldsymbol{\theta})$$
+
+For each observation type, we need a function that takes crater parameters and returns a prediction:
+
+```
+F: (lat, lon, angle, azimuth, diameter) → predicted_observations
+```
+
+**This is the heart of the inversion**: the forward model encodes our physical understanding of how crater parameters influence what we observe.
+
+---
+
+# PART 2: DATA SOURCES AND PREPROCESSING
+
+## 2.1 Dataset Overview
+
+### 2.1.1 Microtektite Concentrations in Marine Cores
+
+**What it is**: Number of microtektites per gram of sediment in deep-sea cores
+
+**Why it constrains crater location**: Concentration decreases with distance from source; pattern reveals crater position and ejecta directionality
+
+**Key sources**:
+- Glass & Pizzuto (1994): 58 cores across Indian and Pacific Oceans
+- Prasad et al. (2007): Additional Indian Ocean cores
+- Schneider et al. (1992): Pacific Ocean transects
+
+**Data structure**:
+```python
+@dataclass
+class MicrotektiteCore:
+    core_id: str              # Unique identifier
+    latitude: float           # Core location (degrees N)
+    longitude: float          # Core location (degrees E)
+    concentration: float      # Microtektites per gram
+    concentration_error: float  # Uncertainty (1σ)
+    depth_in_core: float      # Stratigraphic position (cm)
+    age_constraint: str       # How age was determined
+    reference: str            # Publication source
+```
+
+**Preprocessing requirements**:
+1. Convert all coordinates to consistent reference frame
+2. Propagate concentration uncertainties (often Poisson: σ = √N)
+3. Flag cores with potential reworking or bioturbation
+4. Standardize to common mass basis
+
+### 2.1.2 Cosmogenic ¹⁰Be Content
+
+**What it is**: Concentration of ¹⁰Be (atoms/g) in tektite glass
+
+**Why it constrains crater location**: ¹⁰Be is produced by cosmic ray spallation in the atmosphere and accumulates in surface soils. Tektites from deeper excavation have lower ¹⁰Be. Spatial variation in ¹⁰Be maps excavation depth contours.
+
+**Physical model**:
+$$[^{10}\text{Be}]_{tektite} = [^{10}\text{Be}]_{soil} \cdot f(d_{source})$$
+
+Where $f(d_{source})$ decreases with source depth below surface.
+
+**Key sources**:
+- Ma et al. (2004): Comprehensive ¹⁰Be measurements
+- Rochette et al. (2018): Additional Australasian tektites
+
+**Data structure**:
+```python
+@dataclass
+class Be10Measurement:
+    sample_id: str
+    tektite_type: str         # 'splash-form', 'Muong Nong', 'australite', etc.
+    collection_lat: float
+    collection_lon: float
+    be10_concentration: float  # atoms/g (typically 10^7 - 10^8)
+    be10_error: float         # 1σ uncertainty
+    reference: str
+```
+
+### 2.1.3 Nickel Content
+
+**What it is**: Ni concentration (ppm) in tektite glass
+
+**Why it constrains crater location**: Ni is a siderophile element contributed primarily by the meteoritic impactor. Tektites closer to the crater have more projectile contamination → higher Ni.
+
+**Physical model**:
+$$[\text{Ni}]_{tektite} = [\text{Ni}]_{target} + f_{proj}(r) \cdot [\text{Ni}]_{projectile}$$
+
+Where $f_{proj}(r)$ is the projectile fraction, decreasing with distance $r$ from crater.
+
+**Key sources**:
+- Koeberl (1992): Compilation of tektite Ni data
+- Various major element studies
+
+### 2.1.4 Volatile Element Depletion
+
+**What it is**: Depletion of volatile elements (Na, K, Cu, Zn) relative to parent material
+
+**Why it constrains flight parameters**: Greater volatile loss indicates longer flight time at high temperature → longer distance from source.
+
+**Data**: Isotopic ratios (δ⁶⁵Cu, δ⁶⁶Zn) and elemental abundances
+
+### 2.1.5 Muong Nong Distribution
+
+**What it is**: Geographic distribution of layered, irregular tektites found only within ~300 km of probable source
+
+**Why it constrains crater location**: Muong Nong tektites are too large and fragile for long-range transport; their presence defines a proximal zone.
+
+**Data**: Binary presence/absence at collection localities
+
+### 2.1.6 Absence Constraints
+
+**What it is**: Locations where tektites are definitively absent despite adequate sampling
+
+**Why it matters**: Absence provides information too—constrains the strewn field boundary.
+
+## 2.2 Data Compilation Script
+
+```python
+#!/usr/bin/env python3
+"""
+compile_tektite_data.py - Compile all tektite datasets into unified format
+
+This script:
+1. Reads raw data from multiple sources
+2. Standardizes formats and units
+3. Applies quality filters
+4. Outputs unified HDF5 database
+"""
+
+import numpy as np
+import pandas as pd
+import h5py
+from pathlib import Path
+from dataclasses import dataclass, asdict
+from typing import List, Optional, Tuple
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ============================================================================
+# DATA STRUCTURES
+# ============================================================================
+
+@dataclass
+class MicrotektiteCore:
+    """Single marine core microtektite measurement."""
+    core_id: str
+    latitude: float
+    longitude: float
+    concentration: float          # particles per gram
+    concentration_error: float
+    water_depth: Optional[float] = None
+    reference: str = ""
+    quality_flag: int = 0         # 0=good, 1=questionable, 2=excluded
+    
+    def __post_init__(self):
+        # Validate coordinates
+        if not -90 <= self.latitude <= 90:
+            raise ValueError(f"Invalid latitude: {self.latitude}")
+        if not -180 <= self.longitude <= 360:
+            raise ValueError(f"Invalid longitude: {self.longitude}")
+        # Normalize longitude to [-180, 180]
+        if self.longitude > 180:
+            self.longitude -= 360
+
+@dataclass
+class Be10Sample:
+    """Single ¹⁰Be measurement."""
+    sample_id: str
+    latitude: float
+    longitude: float
+    tektite_type: str             # 'splash', 'muong_nong', 'australite', 'microtektite'
+    be10: float                   # atoms/g
+    be10_error: float
+    mass: Optional[float] = None  # sample mass in grams
+    reference: str = ""
+
+@dataclass
+class NiSample:
+    """Single Ni measurement."""
+    sample_id: str
+    latitude: float
+    longitude: float
+    tektite_type: str
+    ni_ppm: float
+    ni_error: float
+    reference: str = ""
+
+@dataclass 
+class MuongNongLocality:
+    """Muong Nong tektite locality."""
+    locality_id: str
+    latitude: float
+    longitude: float
+    n_specimens: int
+    max_mass_g: Optional[float] = None
+    reference: str = ""
+
+@dataclass
+class AbsenceConstraint:
+    """Location with confirmed tektite absence."""
+    locality_id: str
+    latitude: float
+    longitude: float
+    search_effort: str            # 'extensive', 'moderate', 'limited'
+    sediment_age_confirmed: bool  # True if 788 ka horizon was examined
+    reference: str = ""
+
+# ============================================================================
+# DATA LOADING FUNCTIONS
+# ============================================================================
+
+def load_glass_pizzuto_1994() -> List[MicrotektiteCore]:
+    """
+    Load microtektite data from Glass & Pizzuto (1994).
+    
+    Reference: Glass, B.P. and Pizzuto, J.E. (1994) Geographic variation in 
+    Australasian microtektite concentrations: Implications concerning the 
+    location and size of the source crater. JGR 99: 19075-19081.
+    
+    Note: This data should be digitized from the original publication.
+    The following is a representative subset for implementation testing.
+    """
+    # ACTUAL IMPLEMENTATION: Read from digitized CSV
+    # data = pd.read_csv('data/raw/glass_pizzuto_1994.csv')
+    
+    # PLACEHOLDER: Representative data points (replace with full dataset)
+    raw_data = [
+        # (core_id, lat, lon, conc, error, reference)
+        ("RC14-37", -5.08, 95.52, 42.0, 6.5, "Glass & Pizzuto 1994"),
+        ("RC14-22", 2.35, 96.32, 28.0, 5.3, "Glass & Pizzuto 1994"),
+        ("V29-39", -3.12, 83.52, 15.0, 3.9, "Glass & Pizzuto 1994"),
+        ("RC14-27", -0.47, 89.45, 35.0, 5.9, "Glass & Pizzuto 1994"),
+        # ... add all 58 cores from original publication
+    ]
+    
+    cores = []
+    for row in raw_data:
+        core = MicrotektiteCore(
+            core_id=row[0],
+            latitude=row[1],
+            longitude=row[2],
+            concentration=row[3],
+            concentration_error=row[4],
+            reference=row[5]
+        )
+        cores.append(core)
+    
+    logger.info(f"Loaded {len(cores)} cores from Glass & Pizzuto (1994)")
+    return cores
+
+def load_prasad_2007() -> List[MicrotektiteCore]:
+    """
+    Load microtektite data from Prasad et al. (2007).
+    
+    Reference: Prasad, M.S., et al. (2007) New constraints on the distribution 
+    of Australasian microtektites. Meteoritics & Planetary Science.
+    """
+    # Implementation similar to above
+    raw_data = [
+        # Add data from Prasad et al.
+    ]
+    
+    cores = [MicrotektiteCore(*row) for row in raw_data]
+    logger.info(f"Loaded {len(cores)} cores from Prasad et al. (2007)")
+    return cores
+
+def load_be10_data() -> List[Be10Sample]:
+    """
+    Load ¹⁰Be data from Ma et al. (2004) and other sources.
+    """
+    raw_data = [
+        # (sample_id, lat, lon, type, be10, error, reference)
+        ("VN-1", 16.5, 107.2, "muong_nong", 1.2e8, 0.1e8, "Ma et al. 2004"),
+        ("PH-3", 14.2, 121.5, "splash", 2.8e8, 0.2e8, "Ma et al. 2004"),
+        ("AU-7", -32.1, 138.5, "australite", 3.5e8, 0.3e8, "Ma et al. 2004"),
+        # ... add complete dataset
+    ]
+    
+    samples = []
+    for row in raw_data:
+        sample = Be10Sample(
+            sample_id=row[0],
+            latitude=row[1],
+            longitude=row[2],
+            tektite_type=row[3],
+            be10=row[4],
+            be10_error=row[5],
+            reference=row[6]
+        )
+        samples.append(sample)
+    
+    logger.info(f"Loaded {len(samples)} ¹⁰Be samples")
+    return samples
+
+def load_ni_data() -> List[NiSample]:
+    """Load Ni concentration data."""
+    raw_data = [
+        # (sample_id, lat, lon, type, ni_ppm, error, reference)
+        ("VN-1", 16.5, 107.2, "muong_nong", 180, 20, "Koeberl 1992"),
+        ("PH-3", 14.2, 121.5, "splash", 45, 8, "Koeberl 1992"),
+        # ... add complete dataset
+    ]
+    
+    samples = [NiSample(*row) for row in raw_data]
+    logger.info(f"Loaded {len(samples)} Ni samples")
+    return samples
+
+def load_muong_nong_localities() -> List[MuongNongLocality]:
+    """Load Muong Nong tektite localities."""
+    raw_data = [
+        # (id, lat, lon, n_specimens, max_mass, reference)
+        ("Laos-1", 16.2, 105.8, 50, 3200, "Schnetzler 1992"),
+        ("Vietnam-1", 16.8, 106.5, 25, 1800, "Fiske et al. 1999"),
+        ("Thailand-1", 15.5, 104.2, 15, 850, "Schnetzler 1992"),
+        # ... add all localities
+    ]
+    
+    localities = [MuongNongLocality(*row) for row in raw_data]
+    logger.info(f"Loaded {len(localities)} Muong Nong localities")
+    return localities
+
+# ============================================================================
+# DATA QUALITY CONTROL
+# ============================================================================
+
+def apply_quality_filters(cores: List[MicrotektiteCore]) -> List[MicrotektiteCore]:
+    """
+    Apply quality control filters to microtektite data.
+    
+    Filters:
+    1. Exclude cores with evidence of reworking
+    2. Flag cores with very high/low concentrations as potential outliers
+    3. Exclude cores where 788 ka horizon identification is uncertain
+    """
+    filtered = []
+    
+    for core in cores:
+        # Skip if already flagged
+        if core.quality_flag == 2:
+            continue
+        
+        # Check for anomalous concentration
+        if core.concentration > 500:  # Unusually high
+            logger.warning(f"Core {core.core_id}: anomalously high concentration")
+            core.quality_flag = 1
+        
+        if core.concentration < 0.1 and core.concentration > 0:
+            logger.warning(f"Core {core.core_id}: very low but non-zero concentration")
+            core.quality_flag = 1
+        
+        filtered.append(core)
+    
+    n_excluded = len(cores) - len([c for c in filtered if c.quality_flag == 0])
+    logger.info(f"Quality control: {n_excluded} cores flagged")
+    
+    return filtered
+
+def estimate_concentration_errors(cores: List[MicrotektiteCore]) -> List[MicrotektiteCore]:
+    """
+    Estimate concentration errors where not reported.
+    
+    For counting statistics: σ = √N / mass_examined
+    Minimum error floor of 20% for systematic uncertainties.
+    """
+    for core in cores:
+        if core.concentration_error == 0 or np.isnan(core.concentration_error):
+            # Assume Poisson statistics with minimum 20% error
+            poisson_error = np.sqrt(max(core.concentration, 1))
+            systematic_error = 0.2 * core.concentration
+            core.concentration_error = np.sqrt(poisson_error**2 + systematic_error**2)
+    
+    return cores
+
+# ============================================================================
+# DATABASE CREATION
+# ============================================================================
+
+def create_unified_database(output_path: Path):
+    """
+    Create unified HDF5 database with all datasets.
+    """
+    # Load all data
+    microtektite_cores = []
+    microtektite_cores.extend(load_glass_pizzuto_1994())
+    microtektite_cores.extend(load_prasad_2007())
+    
+    be10_samples = load_be10_data()
+    ni_samples = load_ni_data()
+    muong_nong = load_muong_nong_localities()
+    
+    # Apply quality control
+    microtektite_cores = apply_quality_filters(microtektite_cores)
+    microtektite_cores = estimate_concentration_errors(microtektite_cores)
+    
+    # Create HDF5 file
+    with h5py.File(output_path, 'w') as f:
+        # Microtektite data
+        mt_grp = f.create_group('microtektites')
+        mt_grp.create_dataset('latitude', 
+            data=[c.latitude for c in microtektite_cores])
+        mt_grp.create_dataset('longitude', 
+            data=[c.longitude for c in microtektite_cores])
+        mt_grp.create_dataset('concentration', 
+            data=[c.concentration for c in microtektite_cores])
+        mt_grp.create_dataset('concentration_error', 
+            data=[c.concentration_error for c in microtektite_cores])
+        mt_grp.create_dataset('quality_flag',
+            data=[c.quality_flag for c in microtektite_cores])
+        mt_grp.attrs['n_samples'] = len(microtektite_cores)
+        mt_grp.attrs['description'] = 'Microtektite concentrations (particles/gram)'
+        
+        # ¹⁰Be data
+        be_grp = f.create_group('be10')
+        be_grp.create_dataset('latitude', 
+            data=[s.latitude for s in be10_samples])
+        be_grp.create_dataset('longitude', 
+            data=[s.longitude for s in be10_samples])
+        be_grp.create_dataset('be10', 
+            data=[s.be10 for s in be10_samples])
+        be_grp.create_dataset('be10_error', 
+            data=[s.be10_error for s in be10_samples])
+        be_grp.attrs['n_samples'] = len(be10_samples)
+        be_grp.attrs['units'] = 'atoms/g'
+        
+        # Ni data
+        ni_grp = f.create_group('nickel')
+        ni_grp.create_dataset('latitude', 
+            data=[s.latitude for s in ni_samples])
+        ni_grp.create_dataset('longitude', 
+            data=[s.longitude for s in ni_samples])
+        ni_grp.create_dataset('ni_ppm', 
+            data=[s.ni_ppm for s in ni_samples])
+        ni_grp.create_dataset('ni_error', 
+            data=[s.ni_error for s in ni_samples])
+        ni_grp.attrs['n_samples'] = len(ni_samples)
+        
+        # Muong Nong localities
+        mn_grp = f.create_group('muong_nong')
+        mn_grp.create_dataset('latitude', 
+            data=[l.latitude for l in muong_nong])
+        mn_grp.create_dataset('longitude', 
+            data=[l.longitude for l in muong_nong])
+        mn_grp.create_dataset('n_specimens',
+            data=[l.n_specimens for l in muong_nong])
+        mn_grp.attrs['n_localities'] = len(muong_nong)
+        
+        # Metadata
+        f.attrs['created'] = str(pd.Timestamp.now())
+        f.attrs['description'] = 'Unified Australasian tektite database'
+    
+    logger.info(f"Created database: {output_path}")
+
+# ============================================================================
+# MAIN
+# ============================================================================
+
+if __name__ == '__main__':
+    output_path = Path('data/processed/tektite_database.hdf5')
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    create_unified_database(output_path)
+```
+
+---
+
+# PART 3: FORWARD MODEL DEVELOPMENT
+
+## 3.1 Overview of Forward Model Architecture
+
+The forward model predicts observables from crater parameters. It consists of several sub-models:
+
+```
+                    ┌─────────────────────────────────────────┐
+                    │         CRATER PARAMETERS               │
+                    │  (lat, lon, angle, azimuth, diameter)   │
+                    └────────────────┬────────────────────────┘
+                                     │
+                    ┌────────────────┼────────────────┐
+                    ▼                ▼                ▼
+           ┌───────────────┐ ┌───────────────┐ ┌───────────────┐
+           │   GEOMETRIC   │ │  EXCAVATION   │ │   EJECTION    │
+           │    MODEL      │ │    MODEL      │ │    MODEL      │
+           │ (distances,   │ │ (depth vs.    │ │ (velocity vs. │
+           │  azimuths)    │ │  position)    │ │  distance)    │
+           └───────┬───────┘ └───────┬───────┘ └───────┬───────┘
+                   │                 │                 │
+                   ▼                 ▼                 ▼
+           ┌───────────────┐ ┌───────────────┐ ┌───────────────┐
+           │ CONCENTRATION │ │    ¹⁰Be       │ │   VOLATILE    │
+           │   PREDICTOR   │ │  PREDICTOR    │ │  PREDICTOR    │
+           └───────┬───────┘ └───────┬───────┘ └───────┬───────┘
+                   │                 │                 │
+                   ▼                 ▼                 ▼
+           ┌─────────────────────────────────────────────────┐
+           │              PREDICTED OBSERVABLES               │
+           │  (concentrations, ¹⁰Be, Ni, volatiles, etc.)    │
+           └─────────────────────────────────────────────────┘
+```
+
+## 3.2 Geometric Submodel: Distances and Azimuths
+
+### 3.2.1 Great Circle Distance Calculation
+
+For any observation point at (φ_obs, λ_obs), calculate distance to crater at (φ_c, λ_c):
+
+$$d = R_E \cdot \arccos\left[\sin\phi_c \sin\phi_{obs} + \cos\phi_c \cos\phi_{obs} \cos(\lambda_{obs} - \lambda_c)\right]$$
+
+Where $R_E$ = 6371 km (Earth's mean radius).
+
+**Implementation:**
+
+```python
+import numpy as np
+from typing import Tuple
+
+def haversine_distance(
+    lat1: float, lon1: float,
+    lat2: float, lon2: float,
+    R: float = 6371.0
+) -> float:
+    """
+    Calculate great-circle distance between two points.
+    
+    Parameters
+    ----------
+    lat1, lon1 : float
+        First point coordinates (degrees)
+    lat2, lon2 : float
+        Second point coordinates (degrees)
+    R : float
+        Earth radius (km)
+    
+    Returns
+    -------
+    float
+        Distance in km
+    """
+    # Convert to radians
+    φ1, φ2 = np.radians(lat1), np.radians(lat2)
+    Δφ = np.radians(lat2 - lat1)
+    Δλ = np.radians(lon2 - lon1)
+    
+    # Haversine formula
+    a = np.sin(Δφ/2)**2 + np.cos(φ1) * np.cos(φ2) * np.sin(Δλ/2)**2
+    c = 2 * np.arctan2(np.sqrt(a), np.sqrt(1-a))
+    
+    return R * c
+
+def calculate_azimuth(
+    lat1: float, lon1: float,
+    lat2: float, lon2: float
+) -> float:
+    """
+    Calculate initial bearing from point 1 to point 2.
+    
+    Returns azimuth in degrees (0-360, clockwise from North).
+    """
+    φ1, φ2 = np.radians(lat1), np.radians(lat2)
+    Δλ = np.radians(lon2 - lon1)
+    
+    x = np.sin(Δλ) * np.cos(φ2)
+    y = np.cos(φ1) * np.sin(φ2) - np.sin(φ1) * np.cos(φ2) * np.cos(Δλ)
+    
+    θ = np.arctan2(x, y)
+    
+    return (np.degrees(θ) + 360) % 360
+
+def calculate_angular_offset(
+    azimuth_to_point: float,
+    impact_azimuth: float
+) -> float:
+    """
+    Calculate angular offset between point direction and downrange direction.
+    
+    The "downrange" direction is opposite to the impact azimuth
+    (if impactor came from NW, downrange is to SE).
+    
+    Parameters
+    ----------
+    azimuth_to_point : float
+        Azimuth from crater to observation point (degrees)
+    impact_azimuth : float
+        Direction impactor came FROM (degrees)
+    
+    Returns
+    -------
+    float
+        Angular offset in degrees (0 = directly downrange, 180 = uprange)
+    """
+    # Downrange direction is opposite to incoming direction
+    downrange_azimuth = (impact_azimuth + 180) % 360
+    
+    # Calculate offset
+    offset = abs(azimuth_to_point - downrange_azimuth)
+    if offset > 180:
+        offset = 360 - offset
+    
+    return offset
+```
+
+### 3.2.2 Vectorized Implementation for Multiple Points
+
+```python
+def calculate_distances_and_azimuths(
+    crater_lat: float,
+    crater_lon: float,
+    obs_lats: np.ndarray,
+    obs_lons: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Calculate distances and azimuths for multiple observation points.
+    
+    Parameters
+    ----------
+    crater_lat, crater_lon : float
+        Crater coordinates
+    obs_lats, obs_lons : array
+        Observation point coordinates
+    
+    Returns
+    -------
+    distances : array
+        Distances from crater to each point (km)
+    azimuths : array
+        Azimuths from crater to each point (degrees)
+    """
+    # Convert to radians
+    φ_c = np.radians(crater_lat)
+    λ_c = np.radians(crater_lon)
+    φ_obs = np.radians(obs_lats)
+    λ_obs = np.radians(obs_lons)
+    
+    # Distance calculation (vectorized haversine)
+    Δφ = φ_obs - φ_c
+    Δλ = λ_obs - λ_c
+    
+    a = np.sin(Δφ/2)**2 + np.cos(φ_c) * np.cos(φ_obs) * np.sin(Δλ/2)**2
+    c = 2 * np.arctan2(np.sqrt(a), np.sqrt(1-a))
+    distances = 6371.0 * c
+    
+    # Azimuth calculation (vectorized)
+    x = np.sin(Δλ) * np.cos(φ_obs)
+    y = np.cos(φ_c) * np.sin(φ_obs) - np.sin(φ_c) * np.cos(φ_obs) * np.cos(Δλ)
+    azimuths = (np.degrees(np.arctan2(x, y)) + 360) % 360
+    
+    return distances, azimuths
+```
+
+## 3.3 Microtektite Concentration Model
+
+### 3.3.1 Physical Basis
+
+Microtektite concentration decreases with distance from the source. For oblique impacts, concentration is enhanced in the downrange direction. We model this as:
+
+$$C(r, \alpha) = C_0 \cdot f_{radial}(r) \cdot f_{angular}(\alpha; \theta, \psi)$$
+
+Where:
+- $C_0$ = normalization constant (fit parameter or marginalized)
+- $f_{radial}(r)$ = radial decay function
+- $f_{angular}(\alpha; \theta, \psi)$ = angular modulation (asymmetry)
+- $\alpha$ = angular offset from downrange direction
+- $\theta$ = impact angle
+- $\psi$ = impact azimuth
+
+### 3.3.2 Radial Decay Function
+
+Based on Glass & Pizzuto (1994), concentration approximately follows an exponential decay:
+
+$$f_{radial}(r) = \exp\left(-\frac{r}{r_0}\right)$$
+
+Where $r_0$ is a characteristic decay length that depends on crater size:
+
+$$r_0 \approx k \cdot D_c$$
+
+With $k \approx 100$ (empirical, from Ries tektites).
+
+**Alternative: Power-law decay**
+
+$$f_{radial}(r) = \left(\frac{r_{ref}}{r}\right)^n$$
+
+Where $n \approx 2-3$ and $r_{ref}$ is a reference distance.
+
+### 3.3.3 Angular Modulation Function
+
+For oblique impacts, ejecta is concentrated downrange. Following Pierazzo & Melosh (2000):
+
+$$f_{angular}(\alpha; \theta) = 1 + A(\theta) \cdot \cos(\alpha)$$
+
+Where the asymmetry factor $A(\theta)$ increases as impact angle decreases:
+
+$$A(\theta) = A_{max} \cdot \left(1 - \frac{\theta}{\theta_{ref}}\right) \quad \text{for } \theta < \theta_{ref}$$
+
+With $A_{max} \approx 2-5$ and $\theta_{ref} \approx 45°$.
+
+**More sophisticated model:**
+
+$$f_{angular}(\alpha; \theta) = \exp\left(\frac{\cos\alpha - 1}{\sigma_\alpha^2(\theta)}\right)$$
+
+Where $\sigma_\alpha(\theta)$ controls the width of the downrange enhancement.
+
+### 3.3.4 Complete Concentration Model Implementation
+
+```python
+class MicrotektiteConcentrationModel:
+    """
+    Forward model for microtektite concentration.
+    
+    Predicts concentration at any location given crater parameters.
+    """
+    
+    def __init__(
+        self,
+        decay_type: str = 'exponential',
+        include_asymmetry: bool = True
+    ):
+        """
+        Parameters
+        ----------
+        decay_type : str
+            'exponential' or 'power_law'
+        include_asymmetry : bool
+            Whether to include angular modulation for oblique impacts
+        """
+        self.decay_type = decay_type
+        self.include_asymmetry = include_asymmetry
+        
+        # Model hyperparameters (can be made into parameters to fit)
+        self.k_decay = 100.0        # r_0 = k * D_crater
+        self.n_power = 2.5          # Power-law exponent
+        self.A_max = 3.0            # Maximum asymmetry factor
+        self.theta_ref = 45.0       # Reference angle for asymmetry
+    
+    def radial_decay(
+        self,
+        r: np.ndarray,
+        D_crater: float
+    ) -> np.ndarray:
+        """
+        Calculate radial decay factor.
+        
+        Parameters
+        ----------
+        r : array
+            Distances from crater (km)
+        D_crater : float
+            Crater diameter (km)
+        
+        Returns
+        -------
+        array
+            Radial decay factors (0 to 1)
+        """
+        if self.decay_type == 'exponential':
+            r0 = self.k_decay * D_crater
+            return np.exp(-r / r0)
+        
+        elif self.decay_type == 'power_law':
+            # Avoid division by zero
+            r_safe = np.maximum(r, D_crater)
+            r_ref = 2 * D_crater  # Reference at 2x crater diameter
+            return (r_ref / r_safe) ** self.n_power
+        
+        else:
+            raise ValueError(f"Unknown decay type: {self.decay_type}")
+    
+    def angular_modulation(
+        self,
+        alpha: np.ndarray,
+        theta: float
+    ) -> np.ndarray:
+        """
+        Calculate angular modulation factor.
+        
+        Parameters
+        ----------
+        alpha : array
+            Angular offsets from downrange direction (degrees)
+        theta : float
+            Impact angle from horizontal (degrees)
+        
+        Returns
+        -------
+        array
+            Angular modulation factors (centered on 1)
+        """
+        if not self.include_asymmetry:
+            return np.ones_like(alpha)
+        
+        if theta >= self.theta_ref:
+            # Near-vertical impacts: symmetric
+            return np.ones_like(alpha)
+        
+        # Asymmetry factor increases as angle decreases
+        A = self.A_max * (1 - theta / self.theta_ref)
+        
+        # Modulation: enhanced downrange (alpha=0), reduced uprange (alpha=180)
+        alpha_rad = np.radians(alpha)
+        modulation = 1 + A * np.cos(alpha_rad)
+        
+        # Ensure non-negative
+        return np.maximum(modulation, 0.01)
+    
+    def predict(
+        self,
+        crater_lat: float,
+        crater_lon: float,
+        crater_diameter: float,
+        impact_angle: float,
+        impact_azimuth: float,
+        obs_lats: np.ndarray,
+        obs_lons: np.ndarray,
+        log_C0: float = 0.0
+    ) -> np.ndarray:
+        """
+        Predict microtektite concentrations.
+        
+        Parameters
+        ----------
+        crater_lat, crater_lon : float
+            Crater coordinates
+        crater_diameter : float
+            Crater diameter (km)
+        impact_angle : float
+            Impact angle from horizontal (degrees)
+        impact_azimuth : float
+            Direction impactor came from (degrees)
+        obs_lats, obs_lons : array
+            Observation point coordinates
+        log_C0 : float
+            Log of normalization constant
+        
+        Returns
+        -------
+        array
+            Predicted concentrations at each observation point
+        """
+        # Calculate geometry
+        distances, azimuths = calculate_distances_and_azimuths(
+            crater_lat, crater_lon, obs_lats, obs_lons
+        )
+        
+        # Calculate angular offsets from downrange
+        downrange_azimuth = (impact_azimuth + 180) % 360
+        alpha = np.abs(azimuths - downrange_azimuth)
+        alpha = np.where(alpha > 180, 360 - alpha, alpha)
+        
+        # Calculate concentration components
+        f_radial = self.radial_decay(distances, crater_diameter)
+        f_angular = self.angular_modulation(alpha, impact_angle)
+        
+        # Combine
+        C0 = np.exp(log_C0)
+        concentrations = C0 * f_radial * f_angular
+        
+        return concentrations
+    
+    def predict_log(self, *args, **kwargs) -> np.ndarray:
+        """Predict log-concentrations (useful for likelihood calculations)."""
+        return np.log(np.maximum(self.predict(*args, **kwargs), 1e-10))
+```
+
+## 3.4 ¹⁰Be Model
+
+### 3.4.1 Physical Basis
+
+¹⁰Be in tektites comes from the target material. Surface soils have high ¹⁰Be (accumulated from cosmic ray spallation), while deeper material has lower ¹⁰Be. The excavation model determines what depth of material reaches a given distance.
+
+**Key insight**: Material ejected to greater distances generally comes from shallower depths (higher ¹⁰Be). Material closer to the crater comes from a mix of depths.
+
+### 3.4.2 Excavation Depth Model
+
+Based on Maxwell's Z-model:
+
+$$d_{source}(r) = d_{max} \cdot \left(1 - \left(\frac{r - R_c}{R_{exc} - R_c}\right)^{Z}\right)$$
+
+Where:
+- $d_{max}$ = maximum excavation depth
+- $R_c$ = crater radius
+- $R_{exc}$ = radius of excavation zone
+- $Z$ = excavation flow field exponent (typically 2-3)
+
+### 3.4.3 ¹⁰Be Concentration Model
+
+```python
+class Be10Model:
+    """
+    Forward model for ¹⁰Be concentration in tektites.
+    """
+    
+    def __init__(self):
+        # Soil ¹⁰Be profile parameters
+        self.be10_surface = 5e8      # atoms/g at surface
+        self.be10_deep = 1e7         # atoms/g at depth
+        self.decay_depth = 2.0       # e-folding depth (m)
+        
+        # Excavation parameters
+        self.Z = 2.7                  # Z-model exponent
+    
+    def soil_be10_profile(self, depth: float) -> float:
+        """
+        ¹⁰Be concentration as function of depth in soil.
+        
+        Parameters
+        ----------
+        depth : float
+            Depth below surface (m)
+        
+        Returns
+        -------
+        float
+            ¹⁰Be concentration (atoms/g)
+        """
+        return self.be10_deep + (self.be10_surface - self.be10_deep) * \
+               np.exp(-depth / self.decay_depth)
+    
+    def excavation_depth(
+        self,
+        distance: float,
+        crater_diameter: float,
+        depth_factor: float = 0.1
+    ) -> float:
+        """
+        Estimate source depth for material at given distance.
+        
+        Parameters
+        ----------
+        distance : float
+            Distance from crater center (km)
+        crater_diameter : float
+            Crater diameter (km)
+        depth_factor : float
+            Depth/diameter ratio
+        
+        Returns
+        -------
+        float
+            Estimated source depth (m)
+        """
+        R_c = crater_diameter / 2
+        d_max = depth_factor * crater_diameter * 1000  # Convert to meters
+        R_exc = 1.5 * R_c  # Excavation radius
+        
+        if distance < R_c:
+            # Inside crater: mixed depths
+            return d_max / 2
+        elif distance > R_exc * 5:
+            # Far field: shallow material
+            return 0.1  # Near-surface
+        else:
+            # Transition zone
+            x = (distance - R_c) / (R_exc * 5 - R_c)
+            return d_max * (1 - x ** self.Z)
+    
+    def predict(
+        self,
+        crater_lat: float,
+        crater_lon: float,
+        crater_diameter: float,
+        depth_factor: float,
+        obs_lats: np.ndarray,
+        obs_lons: np.ndarray
+    ) -> np.ndarray:
+        """
+        Predict ¹⁰Be concentrations.
+        """
+        distances, _ = calculate_distances_and_azimuths(
+            crater_lat, crater_lon, obs_lats, obs_lons
+        )
+        
+        # Calculate source depth for each point
+        source_depths = np.array([
+            self.excavation_depth(d, crater_diameter, depth_factor)
+            for d in distances
+        ])
+        
+        # Calculate ¹⁰Be from soil profile
+        be10 = self.soil_be10_profile(source_depths)
+        
+        return be10
+```
+
+## 3.5 Nickel Contamination Model
+
+### 3.5.1 Physical Basis
+
+Ni in tektites comes from both the target rock and the impactor (meteorite). Projectile contamination decreases with distance from the crater as high-velocity ejecta (which travels far) has less time to mix with projectile material.
+
+### 3.5.2 Implementation
+
+```python
+class NickelModel:
+    """
+    Forward model for Ni contamination in tektites.
+    """
+    
+    def __init__(self):
+        # Background Ni in target rocks
+        self.ni_target = 20.0        # ppm (typical crustal)
+        
+        # Projectile Ni
+        self.ni_projectile = 10000.0  # ppm (chondritic)
+        
+        # Contamination decay parameters
+        self.r_contam = 500.0        # km scale for contamination decay
+    
+    def projectile_fraction(
+        self,
+        distance: float,
+        crater_diameter: float,
+        impact_angle: float
+    ) -> float:
+        """
+        Estimate projectile fraction at given distance.
+        
+        Based on Artemieva (2002): projectile contamination decreases
+        with distance and depends on impact angle.
+        """
+        # Contamination scale depends on crater size
+        r_scale = self.r_contam * (crater_diameter / 20)  # Normalized to 20 km crater
+        
+        # Base contamination fraction (decays with distance)
+        f_base = np.exp(-distance / r_scale)
+        
+        # Angle dependence: more mixing at oblique angles
+        # (projectile decapitated at surface)
+        angle_factor = 1.0 + 0.5 * (45 - impact_angle) / 45
+        angle_factor = np.clip(angle_factor, 0.5, 2.0)
+        
+        return f_base * angle_factor * 0.01  # Max ~1% projectile
+    
+    def predict(
+        self,
+        crater_lat: float,
+        crater_lon: float,
+        crater_diameter: float,
+        impact_angle: float,
+        obs_lats: np.ndarray,
+        obs_lons: np.ndarray
+    ) -> np.ndarray:
+        """
+        Predict Ni concentrations.
+        """
+        distances, _ = calculate_distances_and_azimuths(
+            crater_lat, crater_lon, obs_lats, obs_lons
+        )
+        
+        # Calculate projectile fraction
+        f_proj = np.array([
+            self.projectile_fraction(d, crater_diameter, impact_angle)
+            for d in distances
+        ])
+        
+        # Mix target and projectile Ni
+        ni = (1 - f_proj) * self.ni_target + f_proj * self.ni_projectile
+        
+        return ni
+```
+
+## 3.6 Muong Nong Probability Model
+
+### 3.6.1 Physical Basis
+
+Muong Nong tektites are large (up to 24 kg), layered masses that cannot survive long-range ballistic transport. Their presence indicates proximity to the source (within ~300 km).
+
+### 3.6.2 Implementation
+
+```python
+class MuongNongModel:
+    """
+    Model for Muong Nong tektite occurrence probability.
+    """
+    
+    def __init__(self):
+        # Maximum distance for Muong Nong occurrence
+        self.r_max = 300.0  # km
+        
+        # Transition width
+        self.r_sigma = 50.0  # km
+    
+    def probability(
+        self,
+        distance: float
+    ) -> float:
+        """
+        Probability of Muong Nong occurrence at given distance.
+        
+        Returns ~1 for close distances, ~0 for far distances,
+        with smooth transition.
+        """
+        # Sigmoid transition
+        x = (distance - self.r_max) / self.r_sigma
+        return 1 / (1 + np.exp(x))
+    
+    def predict(
+        self,
+        crater_lat: float,
+        crater_lon: float,
+        obs_lats: np.ndarray,
+        obs_lons: np.ndarray
+    ) -> np.ndarray:
+        """
+        Predict Muong Nong occurrence probability.
+        """
+        distances, _ = calculate_distances_and_azimuths(
+            crater_lat, crater_lon, obs_lats, obs_lons
+        )
+        
+        return np.array([self.probability(d) for d in distances])
+```
+
+## 3.7 Unified Forward Model
+
+```python
+class UnifiedForwardModel:
+    """
+    Unified forward model combining all sub-models.
+    
+    This is the main interface for the likelihood function.
+    """
+    
+    def __init__(self):
+        self.concentration_model = MicrotektiteConcentrationModel()
+        self.be10_model = Be10Model()
+        self.nickel_model = NickelModel()
+        self.muong_nong_model = MuongNongModel()
+    
+    def predict_all(
+        self,
+        params: dict,
+        data: dict
+    ) -> dict:
+        """
+        Generate all predictions for given parameters.
+        
+        Parameters
+        ----------
+        params : dict
+            Model parameters:
+            - crater_lat: float
+            - crater_lon: float
+            - crater_diameter: float (km)
+            - impact_angle: float (degrees)
+            - impact_azimuth: float (degrees)
+            - depth_factor: float
+            - log_C0: float (concentration normalization)
+        
+        data : dict
+            Observation data with coordinates:
+            - microtektites: {lat, lon, ...}
+            - be10: {lat, lon, ...}
+            - nickel: {lat, lon, ...}
+            - muong_nong: {lat, lon, ...}
+        
+        Returns
+        -------
+        dict
+            Predictions for each dataset
+        """
+        predictions = {}
+        
+        # Microtektite concentrations
+        if 'microtektites' in data:
+            predictions['microtektites'] = self.concentration_model.predict(
+                crater_lat=params['crater_lat'],
+                crater_lon=params['crater_lon'],
+                crater_diameter=params['crater_diameter'],
+                impact_angle=params['impact_angle'],
+                impact_azimuth=params['impact_azimuth'],
+                obs_lats=data['microtektites']['lat'],
+                obs_lons=data['microtektites']['lon'],
+                log_C0=params.get('log_C0', 0)
+            )
+        
+        # ¹⁰Be
+        if 'be10' in data:
+            predictions['be10'] = self.be10_model.predict(
+                crater_lat=params['crater_lat'],
+                crater_lon=params['crater_lon'],
+                crater_diameter=params['crater_diameter'],
+                depth_factor=params.get('depth_factor', 0.1),
+                obs_lats=data['be10']['lat'],
+                obs_lons=data['be10']['lon']
+            )
+        
+        # Nickel
+        if 'nickel' in data:
+            predictions['nickel'] = self.nickel_model.predict(
+                crater_lat=params['crater_lat'],
+                crater_lon=params['crater_lon'],
+                crater_diameter=params['crater_diameter'],
+                impact_angle=params['impact_angle'],
+                obs_lats=data['nickel']['lat'],
+                obs_lons=data['nickel']['lon']
+            )
+        
+        # Muong Nong
+        if 'muong_nong' in data:
+            predictions['muong_nong'] = self.muong_nong_model.predict(
+                crater_lat=params['crater_lat'],
+                crater_lon=params['crater_lon'],
+                obs_lats=data['muong_nong']['lat'],
+                obs_lons=data['muong_nong']['lon']
+            )
+        
+        return predictions
+```
+
+---
+
+# PART 4: LIKELIHOOD FUNCTIONS
+
+## 4.1 Likelihood Function Theory
+
+The likelihood function quantifies how probable the observed data is, given model parameters:
+
+$$\mathcal{L}(\boldsymbol{\theta}) = P(\mathbf{D} | \boldsymbol{\theta})$$
+
+For computational stability, we work with the **log-likelihood**:
+
+$$\ln \mathcal{L}(\boldsymbol{\theta}) = \ln P(\mathbf{D} | \boldsymbol{\theta})$$
+
+## 4.2 Gaussian Likelihood for Continuous Data
+
+For data with Gaussian errors:
+
+$$\ln \mathcal{L} = -\frac{1}{2} \sum_i \left[ \frac{(D_i - M_i(\boldsymbol{\theta}))^2}{\sigma_i^2} + \ln(2\pi\sigma_i^2) \right]$$
+
+Where:
+- $D_i$ = observed value
+- $M_i(\boldsymbol{\theta})$ = model prediction
+- $\sigma_i$ = measurement uncertainty
+
+**Simplified form (ignoring constant):**
+
+$$\ln \mathcal{L} = -\frac{1}{2} \chi^2 = -\frac{1}{2} \sum_i \frac{(D_i - M_i)^2}{\sigma_i^2}$$
+
+## 4.3 Log-Normal Likelihood for Concentrations
+
+Concentrations are positive and span orders of magnitude. A log-normal likelihood is often more appropriate:
+
+$$\ln \mathcal{L} = -\frac{1}{2} \sum_i \left[ \frac{(\ln D_i - \ln M_i)^2}{\sigma_{\ln}^2} \right]$$
+
+Where $\sigma_{\ln}$ is the uncertainty in log-space.
+
+## 4.4 Bernoulli Likelihood for Presence/Absence
+
+For Muong Nong (presence/absence data):
+
+$$\ln \mathcal{L} = \sum_i \left[ y_i \ln p_i + (1-y_i) \ln(1-p_i) \right]$$
+
+Where:
+- $y_i$ = 1 if Muong Nong present, 0 if absent
+- $p_i$ = predicted probability of presence
+
+## 4.5 Combined Likelihood Implementation
+
+```python
+class CombinedLikelihood:
+    """
+    Combined likelihood function for all datasets.
+    
+    Each dataset contributes independently to the total likelihood.
+    """
+    
+    def __init__(
+        self,
+        forward_model: UnifiedForwardModel,
+        data: dict,
+        weights: dict = None
+    ):
+        """
+        Parameters
+        ----------
+        forward_model : UnifiedForwardModel
+            The forward model instance
+        data : dict
+            All observational data
+        weights : dict
+            Optional weights for each dataset (for sensitivity studies)
+        """
+        self.forward_model = forward_model
+        self.data = data
+        self.weights = weights or {
+            'microtektites': 1.0,
+            'be10': 1.0,
+            'nickel': 1.0,
+            'muong_nong': 1.0
+        }
+    
+    def log_likelihood_microtektites(
+        self,
+        predictions: np.ndarray
+    ) -> float:
+        """
+        Log-likelihood for microtektite concentrations.
+        
+        Uses log-normal likelihood.
+        """
+        observed = self.data['microtektites']['concentration']
+        errors = self.data['microtektites']['concentration_error']
+        
+        # Convert to log-space
+        log_obs = np.log(np.maximum(observed, 1e-10))
+        log_pred = np.log(np.maximum(predictions, 1e-10))
+        
+        # Relative error in log-space
+        log_errors = errors / np.maximum(observed, 1e-10)
+        log_errors = np.maximum(log_errors, 0.1)  # Minimum 10% error
+        
+        # Chi-squared
+        chi2 = np.sum(((log_obs - log_pred) / log_errors) ** 2)
+        
+        return -0.5 * chi2
+    
+    def log_likelihood_be10(
+        self,
+        predictions: np.ndarray
+    ) -> float:
+        """
+        Log-likelihood for ¹⁰Be data.
+        
+        Uses log-normal likelihood (concentrations span orders of magnitude).
+        """
+        observed = self.data['be10']['be10']
+        errors = self.data['be10']['be10_error']
+        
+        log_obs = np.log(observed)
+        log_pred = np.log(np.maximum(predictions, 1e6))
+        log_errors = errors / observed
+        
+        chi2 = np.sum(((log_obs - log_pred) / log_errors) ** 2)
+        
+        return -0.5 * chi2
+    
+    def log_likelihood_nickel(
+        self,
+        predictions: np.ndarray
+    ) -> float:
+        """
+        Log-likelihood for Ni data.
+        
+        Uses Gaussian likelihood (linear scale appropriate).
+        """
+        observed = self.data['nickel']['ni_ppm']
+        errors = self.data['nickel']['ni_error']
+        
+        chi2 = np.sum(((observed - predictions) / errors) ** 2)
+        
+        return -0.5 * chi2
+    
+    def log_likelihood_muong_nong(
+        self,
+        predictions: np.ndarray
+    ) -> float:
+        """
+        Log-likelihood for Muong Nong presence/absence.
+        
+        Uses Bernoulli likelihood.
+        """
+        # All Muong Nong localities in our data are "present" (y=1)
+        # We should also include absence constraints
+        
+        # For presence data
+        p = np.clip(predictions, 1e-10, 1 - 1e-10)
+        log_lik = np.sum(np.log(p))
+        
+        # TODO: Add absence constraints
+        
+        return log_lik
+    
+    def __call__(self, params: dict) -> float:
+        """
+        Compute total log-likelihood.
+        
+        Parameters
+        ----------
+        params : dict
+            Model parameters
+        
+        Returns
+        -------
+        float
+            Total log-likelihood
+        """
+        # Generate predictions
+        predictions = self.forward_model.predict_all(params, self.data)
+        
+        # Compute individual log-likelihoods
+        total_log_lik = 0.0
+        
+        if 'microtektites' in predictions:
+            ll = self.log_likelihood_microtektites(predictions['microtektites'])
+            total_log_lik += self.weights['microtektites'] * ll
+        
+        if 'be10' in predictions:
+            ll = self.log_likelihood_be10(predictions['be10'])
+            total_log_lik += self.weights['be10'] * ll
+        
+        if 'nickel' in predictions:
+            ll = self.log_likelihood_nickel(predictions['nickel'])
+            total_log_lik += self.weights['nickel'] * ll
+        
+        if 'muong_nong' in predictions:
+            ll = self.log_likelihood_muong_nong(predictions['muong_nong'])
+            total_log_lik += self.weights['muong_nong'] * ll
+        
+        return total_log_lik
+```
+
+---
+
+# PART 5: PRIOR DISTRIBUTIONS
+
+## 5.1 Prior Selection Philosophy
+
+Priors encode our knowledge before seeing the data. We use **weakly informative priors** that:
+1. Constrain parameters to physically reasonable ranges
+2. Do not strongly favor any particular value within that range
+3. Are proper (integrate to 1) to ensure valid posterior
+
+## 5.2 Prior Specifications
+
+### 5.2.1 Crater Location
+
+**Prior knowledge**: The source is almost certainly in Southeast Asia (Indochina region) based on:
+- Muong Nong distribution
+- Previous regression analyses
+- Maximum microtektite concentrations
+
+**Prior choice**: Uniform over plausible region
+
+$$P(\phi_c) = \text{Uniform}(5°\text{N}, 30°\text{N})$$
+$$P(\lambda_c) = \text{Uniform}(95°\text{E}, 120°\text{E})$$
+
+### 5.2.2 Impact Angle
+
+**Prior knowledge**: 
+- Oblique impacts are geometrically more likely: $P(\theta) \propto \sin(2\theta)$
+- Evidence suggests Australasian impact was very oblique (5-15°)
+
+**Prior choice**: Sin-weighted with preference for low angles
+
+$$P(\theta) \propto \sin(2\theta) \cdot \exp\left(-\frac{(\theta - 10)^2}{2 \cdot 15^2}\right)$$
+
+This combines geometric probability with observational evidence.
+
+### 5.2.3 Impact Azimuth
+
+**Prior knowledge**: Strewn field extends SE from Indochina, suggesting NW impactor approach
+
+**Prior choice**: Von Mises distribution (circular Gaussian)
+
+$$P(\psi) = \frac{e^{\kappa \cos(\psi - \mu)}}{2\pi I_0(\kappa)}$$
+
+With $\mu = 315°$ (NW) and $\kappa = 2$ (moderately concentrated).
+
+### 5.2.4 Crater Diameter
+
+**Prior knowledge**:
+- Bolaven hypothesis: ~15-17 km
+- Must be large enough to produce observed tektite mass
+- Larger craters would likely be visible
+
+**Prior choice**: Log-normal
+
+$$P(D_c) = \text{LogNormal}(\mu=\ln(30), \sigma=0.5)$$
+
+Mode around 25 km, allowing range 10-100 km.
+
+### 5.2.5 Depth Factor
+
+**Prior choice**: Uniform over physical range
+
+$$P(f_d) = \text{Uniform}(0.05, 0.3)$$
+
+## 5.3 Prior Implementation
+
+```python
+import scipy.stats as stats
+
+class Priors:
+    """
+    Prior distributions for all model parameters.
+    """
+    
+    def __init__(self):
+        # Define distributions
+        self.crater_lat_prior = stats.uniform(loc=5, scale=25)      # 5-30°N
+        self.crater_lon_prior = stats.uniform(loc=95, scale=25)     # 95-120°E
+        self.crater_diameter_prior = stats.lognorm(s=0.5, scale=30)  # Mode ~25 km
+        self.depth_factor_prior = stats.uniform(loc=0.05, scale=0.25)  # 0.05-0.30
+        
+        # Impact angle: custom distribution
+        # Impact azimuth: von Mises
+        self.azimuth_prior_mu = np.radians(315)  # NW
+        self.azimuth_prior_kappa = 2.0
+    
+    def log_prior_angle(self, theta: float) -> float:
+        """
+        Log-prior for impact angle.
+        
+        Combines geometric probability with evidence for oblique impact.
+        """
+        if theta < 1 or theta > 89:
+            return -np.inf
+        
+        # Geometric factor: sin(2θ)
+        geometric = np.sin(np.radians(2 * theta))
+        
+        # Evidence-based preference for low angles
+        evidence = np.exp(-((theta - 10) ** 2) / (2 * 15 ** 2))
+        
+        return np.log(geometric * evidence + 1e-10)
+    
+    def log_prior_azimuth(self, psi: float) -> float:
+        """
+        Log-prior for impact azimuth (von Mises).
+        """
+        psi_rad = np.radians(psi)
+        
+        # Von Mises log-pdf
+        log_p = self.azimuth_prior_kappa * np.cos(psi_rad - self.azimuth_prior_mu)
+        log_p -= np.log(2 * np.pi * np.i0(self.azimuth_prior_kappa))
+        
+        return log_p
+    
+    def __call__(self, params: dict) -> float:
+        """
+        Compute total log-prior.
+        
+        Parameters
+        ----------
+        params : dict
+            Model parameters
+        
+        Returns
+        -------
+        float
+            Log-prior probability
+        """
+        log_prior = 0.0
+        
+        # Location
+        lat = params['crater_lat']
+        lon = params['crater_lon']
+        
+        if not (5 <= lat <= 30 and 95 <= lon <= 120):
+            return -np.inf
+        
+        log_prior += self.crater_lat_prior.logpdf(lat)
+        log_prior += self.crater_lon_prior.logpdf(lon)
+        
+        # Crater diameter
+        D = params['crater_diameter']
+        if D < 5 or D > 200:
+            return -np.inf
+        log_prior += self.crater_diameter_prior.logpdf(D)
+        
+        # Impact angle
+        theta = params['impact_angle']
+        log_prior += self.log_prior_angle(theta)
+        
+        # Impact azimuth
+        psi = params['impact_azimuth']
+        log_prior += self.log_prior_azimuth(psi)
+        
+        # Depth factor
+        fd = params.get('depth_factor', 0.1)
+        if not (0.05 <= fd <= 0.3):
+            return -np.inf
+        log_prior += self.depth_factor_prior.logpdf(fd)
+        
+        return log_prior
+```
+
+---
+
+# PART 6: MCMC SAMPLING
+
+## 6.1 MCMC Algorithm Selection
+
+### 6.1.1 Options Comparison
+
+| Algorithm | Pros | Cons | Best For |
+|-----------|------|------|----------|
+| Metropolis-Hastings | Simple, robust | Slow convergence | Debugging, simple problems |
+| emcee (affine-invariant ensemble) | Parallel, handles correlations | Many walkers needed | Moderately complex problems |
+| PyMC (NUTS/HMC) | Fast convergence, automatic tuning | Complex setup, needs gradients | Complex problems |
+| nested sampling (dynesty) | Computes evidence, handles multimodality | Slower, complex | Model comparison |
+
+**Recommendation**: Start with `emcee` for simplicity, use `PyMC` for production.
+
+## 6.2 Implementation with emcee
+
+```python
+#!/usr/bin/env python3
+"""
+run_mcmc_emcee.py - MCMC sampling using emcee
+
+This script runs the Bayesian inversion using the emcee sampler.
+"""
+
+import numpy as np
+import emcee
+import h5py
+from pathlib import Path
+import logging
+from typing import Callable, Tuple
+import multiprocessing
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ============================================================================
+# POSTERIOR FUNCTION
+# ============================================================================
+
+class Posterior:
+    """
+    Posterior probability function for MCMC sampling.
+    """
+    
+    def __init__(
+        self,
+        likelihood: Callable,
+        prior: Callable,
+        param_names: list
+    ):
+        self.likelihood = likelihood
+        self.prior = prior
+        self.param_names = param_names
+        self.n_params = len(param_names)
+    
+    def array_to_dict(self, theta: np.ndarray) -> dict:
+        """Convert parameter array to dictionary."""
+        return {name: theta[i] for i, name in enumerate(self.param_names)}
+    
+    def __call__(self, theta: np.ndarray) -> float:
+        """
+        Compute log-posterior.
+        
+        Parameters
+        ----------
+        theta : array
+            Parameter vector
+        
+        Returns
+        -------
+        float
+            Log-posterior probability
+        """
+        params = self.array_to_dict(theta)
+        
+        # Evaluate prior
+        log_prior = self.prior(params)
+        if not np.isfinite(log_prior):
+            return -np.inf
+        
+        # Evaluate likelihood
+        log_lik = self.likelihood(params)
+        if not np.isfinite(log_lik):
+            return -np.inf
+        
+        return log_prior + log_lik
+
+# ============================================================================
+# SAMPLER CONFIGURATION
+# ============================================================================
+
+def initialize_walkers(
+    n_walkers: int,
+    param_ranges: dict,
+    param_names: list
+) -> np.ndarray:
+    """
+    Initialize walker positions.
+    
+    Walkers are initialized as a small ball around the center of prior ranges,
+    with some scatter to ensure good exploration.
+    
+    Parameters
+    ----------
+    n_walkers : int
+        Number of walkers
+    param_ranges : dict
+        {param_name: (min, max)} for each parameter
+    param_names : list
+        Ordered parameter names
+    
+    Returns
+    -------
+    array
+        Initial positions, shape (n_walkers, n_params)
+    """
+    n_params = len(param_names)
+    positions = np.zeros((n_walkers, n_params))
+    
+    for i, name in enumerate(param_names):
+        pmin, pmax = param_ranges[name]
+        center = (pmin + pmax) / 2
+        width = (pmax - pmin) / 4  # 1/4 of total range
+        
+        positions[:, i] = center + width * np.random.randn(n_walkers)
+        
+        # Clip to valid range
+        positions[:, i] = np.clip(positions[:, i], pmin * 1.01, pmax * 0.99)
+    
+    return positions
+
+def run_mcmc(
+    posterior: Posterior,
+    n_walkers: int = 64,
+    n_steps: int = 5000,
+    n_burnin: int = 1000,
+    param_ranges: dict = None,
+    output_file: Path = None,
+    n_processes: int = None
+) -> Tuple[np.ndarray, emcee.EnsembleSampler]:
+    """
+    Run MCMC sampling.
+    
+    Parameters
+    ----------
+    posterior : Posterior
+        Posterior function
+    n_walkers : int
+        Number of walkers (should be >= 2 * n_params)
+    n_steps : int
+        Number of MCMC steps
+    n_burnin : int
+        Number of burn-in steps to discard
+    param_ranges : dict
+        Parameter ranges for initialization
+    output_file : Path
+        Where to save results
+    n_processes : int
+        Number of parallel processes (None = auto)
+    
+    Returns
+    -------
+    samples : array
+        Posterior samples, shape (n_samples, n_params)
+    sampler : EnsembleSampler
+        The emcee sampler object
+    """
+    n_params = posterior.n_params
+    
+    # Ensure enough walkers
+    n_walkers = max(n_walkers, 2 * n_params + 2)
+    
+    logger.info(f"Running MCMC with {n_walkers} walkers, {n_steps} steps")
+    
+    # Default parameter ranges
+    if param_ranges is None:
+        param_ranges = {
+            'crater_lat': (5, 30),
+            'crater_lon': (95, 120),
+            'crater_diameter': (10, 100),
+            'impact_angle': (5, 45),
+            'impact_azimuth': (270, 360),
+            'depth_factor': (0.05, 0.3),
+            'log_C0': (-5, 5)
+        }
+    
+    # Initialize walkers
+    initial_positions = initialize_walkers(
+        n_walkers, param_ranges, posterior.param_names
+    )
+    
+    # Set up sampler
+    if n_processes is None:
+        n_processes = max(1, multiprocessing.cpu_count() - 1)
+    
+    with multiprocessing.Pool(n_processes) as pool:
+        sampler = emcee.EnsembleSampler(
+            n_walkers, n_params, posterior,
+            pool=pool
+        )
+        
+        # Run burn-in
+        logger.info(f"Running burn-in ({n_burnin} steps)...")
+        state = sampler.run_mcmc(initial_positions, n_burnin, progress=True)
+        sampler.reset()
+        
+        # Production run
+        logger.info(f"Running production ({n_steps} steps)...")
+        sampler.run_mcmc(state, n_steps, progress=True)
+    
+    # Extract samples
+    samples = sampler.get_chain(flat=True)
+    
+    # Save results
+    if output_file is not None:
+        save_mcmc_results(output_file, sampler, posterior.param_names)
+    
+    # Diagnostics
+    print_diagnostics(sampler, posterior.param_names)
+    
+    return samples, sampler
+
+def save_mcmc_results(
+    output_file: Path,
+    sampler: emcee.EnsembleSampler,
+    param_names: list
+):
+    """Save MCMC results to HDF5 file."""
+    with h5py.File(output_file, 'w') as f:
+        # Save chain
+        f.create_dataset('chain', data=sampler.get_chain())
+        f.create_dataset('log_prob', data=sampler.get_log_prob())
+        
+        # Save flattened samples
+        f.create_dataset('samples', data=sampler.get_chain(flat=True))
+        
+        # Save parameter names
+        f.attrs['param_names'] = param_names
+        f.attrs['n_walkers'] = sampler.nwalkers
+        f.attrs['n_steps'] = sampler.iteration
+    
+    logger.info(f"Saved results to {output_file}")
+
+def print_diagnostics(
+    sampler: emcee.EnsembleSampler,
+    param_names: list
+):
+    """Print MCMC diagnostics."""
+    print("\n" + "="*60)
+    print("MCMC DIAGNOSTICS")
+    print("="*60)
+    
+    # Acceptance fraction
+    acc = sampler.acceptance_fraction
+    print(f"\nAcceptance fraction: {np.mean(acc):.3f} ± {np.std(acc):.3f}")
+    print(f"  (Ideal: 0.2-0.5)")
+    
+    # Autocorrelation time
+    try:
+        tau = sampler.get_autocorr_time(quiet=True)
+        print(f"\nAutocorrelation times:")
+        for name, t in zip(param_names, tau):
+            print(f"  {name}: {t:.1f}")
+        print(f"  Mean: {np.mean(tau):.1f}")
+        
+        # Effective sample size
+        n_samples = sampler.get_chain(flat=True).shape[0]
+        ess = n_samples / np.mean(tau)
+        print(f"\nEffective sample size: {ess:.0f}")
+        print(f"  (Target: >1000)")
+    except:
+        print("\nAutocorrelation time: Could not estimate (chain too short?)")
+    
+    # Parameter summaries
+    samples = sampler.get_chain(flat=True)
+    print(f"\nParameter summaries (mean ± std):")
+    for i, name in enumerate(param_names):
+        mean = np.mean(samples[:, i])
+        std = np.std(samples[:, i])
+        q16, q50, q84 = np.percentile(samples[:, i], [16, 50, 84])
+        print(f"  {name}: {q50:.2f} (+{q84-q50:.2f} / -{q50-q16:.2f})")
+    
+    print("="*60 + "\n")
+```
+
+## 6.3 Implementation with PyMC
+
+```python
+#!/usr/bin/env python3
+"""
+run_mcmc_pymc.py - MCMC sampling using PyMC
+
+PyMC provides more sophisticated samplers (NUTS, HMC) that can
+converge faster than emcee for complex posteriors.
+"""
+
+import numpy as np
+import pymc as pm
+import arviz as az
+from pathlib import Path
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+def build_pymc_model(
+    data: dict,
+    forward_model,
+) -> pm.Model:
+    """
+    Build PyMC model for Bayesian inversion.
+    
+    Parameters
+    ----------
+    data : dict
+        Observational data
+    forward_model : UnifiedForwardModel
+        Forward model instance
+    
+    Returns
+    -------
+    pm.Model
+        PyMC model
+    """
+    with pm.Model() as model:
+        # ============================================================
+        # PRIORS
+        # ============================================================
+        
+        # Crater location
+        crater_lat = pm.Uniform('crater_lat', lower=5, upper=30)
+        crater_lon = pm.Uniform('crater_lon', lower=95, upper=120)
+        
+        # Crater diameter (log-normal)
+        crater_diameter = pm.Lognormal('crater_diameter', mu=np.log(30), sigma=0.5)
+        
+        # Impact angle (custom prior via potential)
+        impact_angle_raw = pm.Uniform('impact_angle_raw', lower=5, upper=45)
+        
+        # Add geometric weighting via potential
+        angle_rad = impact_angle_raw * np.pi / 180
+        geometric_weight = pm.math.sin(2 * angle_rad)
+        pm.Potential('angle_geometric_prior', pm.math.log(geometric_weight))
+        
+        # Impact azimuth (von Mises)
+        impact_azimuth = pm.VonMises('impact_azimuth', mu=315*np.pi/180, kappa=2)
+        impact_azimuth_deg = pm.Deterministic(
+            'impact_azimuth_deg', 
+            impact_azimuth * 180 / np.pi
+        )
+        
+        # Depth factor
+        depth_factor = pm.Uniform('depth_factor', lower=0.05, upper=0.3)
+        
+        # Concentration normalization
+        log_C0 = pm.Normal('log_C0', mu=0, sigma=2)
+        
+        # ============================================================
+        # FORWARD MODEL (using Theano/Aesara operations)
+        # ============================================================
+        
+        # NOTE: For complex forward models, we may need to use
+        # pm.Potential with a black-box likelihood function.
+        # See below for implementation.
+        
+        # ============================================================
+        # LIKELIHOOD
+        # ============================================================
+        
+        # For now, use a black-box approach
+        # This requires defining a custom likelihood function
+        
+    return model
+
+def run_pymc_sampling(
+    model: pm.Model,
+    n_samples: int = 2000,
+    n_tune: int = 1000,
+    n_chains: int = 4,
+    target_accept: float = 0.9,
+    output_file: Path = None
+):
+    """
+    Run PyMC sampling.
+    
+    Parameters
+    ----------
+    model : pm.Model
+        PyMC model
+    n_samples : int
+        Number of samples per chain
+    n_tune : int
+        Number of tuning steps
+    n_chains : int
+        Number of parallel chains
+    target_accept : float
+        Target acceptance probability for NUTS
+    output_file : Path
+        Where to save results
+    
+    Returns
+    -------
+    az.InferenceData
+        ArviZ InferenceData object with results
+    """
+    with model:
+        # Sample
+        logger.info(f"Running PyMC NUTS sampler...")
+        logger.info(f"  {n_chains} chains × {n_samples} samples")
+        
+        trace = pm.sample(
+            draws=n_samples,
+            tune=n_tune,
+            chains=n_chains,
+            target_accept=target_accept,
+            return_inferencedata=True,
+            progressbar=True
+        )
+    
+    # Diagnostics
+    print("\n" + "="*60)
+    print("CONVERGENCE DIAGNOSTICS")
+    print("="*60)
+    print(az.summary(trace))
+    
+    # Check R-hat
+    rhat = az.rhat(trace)
+    print(f"\nR-hat values (should be < 1.01):")
+    for var in rhat.data_vars:
+        print(f"  {var}: {float(rhat[var].values):.4f}")
+    
+    # Save
+    if output_file is not None:
+        trace.to_netcdf(output_file)
+        logger.info(f"Saved results to {output_file}")
+    
+    return trace
+```
+
+## 6.4 Black-Box Likelihood for PyMC
+
+When the forward model cannot be expressed in Theano/Aesara operations:
+
+```python
+import pytensor.tensor as pt
+from pytensor.graph.op import Op
+from pytensor.graph.basic import Apply
+
+class BlackBoxLikelihood(Op):
+    """
+    Custom Theano Op for black-box likelihood function.
+    
+    This allows using arbitrary Python functions as likelihoods in PyMC.
+    Note: This prevents automatic differentiation, so NUTS won't work.
+    Use Metropolis sampler instead.
+    """
+    
+    itypes = [pt.dvector]  # Input: parameter vector
+    otypes = [pt.dscalar]  # Output: log-likelihood
+    
+    def __init__(self, likelihood_func, param_names):
+        self.likelihood_func = likelihood_func
+        self.param_names = param_names
+    
+    def perform(self, node, inputs, outputs):
+        (theta,) = inputs
+        
+        # Convert to dictionary
+        params = {name: theta[i] for i, name in enumerate(self.param_names)}
+        
+        # Evaluate likelihood
+        log_lik = self.likelihood_func(params)
+        
+        outputs[0][0] = np.array(log_lik)
+
+def build_blackbox_model(
+    likelihood_func,
+    param_names: list,
+    param_ranges: dict
+) -> pm.Model:
+    """
+    Build PyMC model with black-box likelihood.
+    """
+    with pm.Model() as model:
+        # Define parameters as a single vector for the black-box Op
+        params = []
+        for name in param_names:
+            pmin, pmax = param_ranges[name]
+            p = pm.Uniform(name, lower=pmin, upper=pmax)
+            params.append(p)
+        
+        theta = pt.as_tensor_variable(params)
+        
+        # Add black-box likelihood
+        logl = BlackBoxLikelihood(likelihood_func, param_names)
+        pm.Potential('likelihood', logl(theta))
+    
+    return model
+```
+
+---
+
+# PART 7: CONVERGENCE DIAGNOSTICS
+
+## 7.1 Essential Diagnostics
+
+### 7.1.1 Trace Plots
+
+Visual inspection of chains for:
+- Stationarity (chains should look like "fuzzy caterpillars")
+- Mixing (chains should explore the full parameter space)
+- Convergence (multiple chains should converge to same distribution)
+
+### 7.1.2 R-hat (Gelman-Rubin Statistic)
+
+Compares within-chain and between-chain variance:
+
+$$\hat{R} = \sqrt{\frac{\hat{V}}{W}}$$
+
+Where:
+- $W$ = within-chain variance
+- $\hat{V}$ = total variance estimate
+
+**Criterion**: $\hat{R} < 1.01$ for all parameters
+
+### 7.1.3 Effective Sample Size (ESS)
+
+Accounts for autocorrelation:
+
+$$\text{ESS} = \frac{N}{1 + 2\sum_{k=1}^{\infty} \rho_k}$$
+
+Where $\rho_k$ is the autocorrelation at lag $k$.
+
+**Criterion**: ESS > 400 (minimum), >1000 (ideal) for each parameter
+
+### 7.1.4 Autocorrelation Function
+
+Plot ACF for each parameter; should decay to zero within ~50-100 lags.
+
+## 7.2 Diagnostic Implementation
+
+```python
+#!/usr/bin/env python3
+"""
+diagnostics.py - MCMC convergence diagnostics
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+from typing import List, Tuple
+import arviz as az
+
+def compute_rhat(chains: np.ndarray) -> float:
+    """
+    Compute Gelman-Rubin R-hat statistic.
+    
+    Parameters
+    ----------
+    chains : array
+        Shape (n_chains, n_samples)
+    
+    Returns
+    -------
+    float
+        R-hat value
+    """
+    n_chains, n_samples = chains.shape
+    
+    # Chain means
+    chain_means = np.mean(chains, axis=1)
+    
+    # Overall mean
+    overall_mean = np.mean(chain_means)
+    
+    # Between-chain variance
+    B = n_samples * np.var(chain_means, ddof=1)
+    
+    # Within-chain variance
+    W = np.mean(np.var(chains, axis=1, ddof=1))
+    
+    # Variance estimate
+    V_hat = (1 - 1/n_samples) * W + (1/n_samples) * B
+    
+    # R-hat
+    R_hat = np.sqrt(V_hat / W)
+    
+    return R_hat
+
+def compute_ess(samples: np.ndarray) -> float:
+    """
+    Compute effective sample size.
+    
+    Parameters
+    ----------
+    samples : array
+        1D array of samples
+    
+    Returns
+    -------
+    float
+        Effective sample size
+    """
+    n = len(samples)
+    
+    # Compute autocorrelation
+    acf = np.correlate(samples - np.mean(samples), samples - np.mean(samples), mode='full')
+    acf = acf[n-1:] / acf[n-1]  # Normalize
+    
+    # Sum autocorrelations until they become negative
+    # (Geyer's initial positive sequence estimator)
+    tau = 1.0
+    for k in range(1, n // 2):
+        if acf[k] + acf[k+1] > 0:
+            tau += 2 * acf[k]
+        else:
+            break
+    
+    return n / tau
+
+def plot_diagnostics(
+    samples: np.ndarray,
+    param_names: List[str],
+    chain: np.ndarray = None,
+    output_file: str = None
+):
+    """
+    Generate comprehensive diagnostic plots.
+    
+    Parameters
+    ----------
+    samples : array
+        Flattened samples, shape (n_samples, n_params)
+    param_names : list
+        Parameter names
+    chain : array, optional
+        Full chain, shape (n_walkers, n_steps, n_params) for trace plots
+    output_file : str
+        Where to save figure
+    """
+    n_params = len(param_names)
+    
+    fig, axes = plt.subplots(n_params, 3, figsize=(15, 3*n_params))
+    
+    for i, name in enumerate(param_names):
+        # Trace plot
+        if chain is not None:
+            ax = axes[i, 0]
+            for j in range(min(10, chain.shape[0])):  # Plot up to 10 walkers
+                ax.plot(chain[j, :, i], alpha=0.3, lw=0.5)
+            ax.set_ylabel(name)
+            ax.set_xlabel('Step')
+            ax.set_title(f'Trace: {name}')
+        
+        # Histogram
+        ax = axes[i, 1]
+        ax.hist(samples[:, i], bins=50, density=True, alpha=0.7)
+        ax.axvline(np.median(samples[:, i]), color='r', linestyle='--', label='Median')
+        q16, q84 = np.percentile(samples[:, i], [16, 84])
+        ax.axvline(q16, color='r', linestyle=':', alpha=0.5)
+        ax.axvline(q84, color='r', linestyle=':', alpha=0.5)
+        ax.set_xlabel(name)
+        ax.set_title(f'Posterior: {name}')
+        ax.legend()
+        
+        # Autocorrelation
+        ax = axes[i, 2]
+        max_lag = min(100, len(samples[:, i]) // 10)
+        acf = np.correlate(
+            samples[:, i] - np.mean(samples[:, i]),
+            samples[:, i] - np.mean(samples[:, i]),
+            mode='full'
+        )
+        acf = acf[len(acf)//2:]
+        acf = acf[:max_lag] / acf[0]
+        ax.bar(range(max_lag), acf, width=1, alpha=0.7)
+        ax.axhline(0, color='k', linestyle='-', lw=0.5)
+        ax.axhline(0.05, color='r', linestyle='--', lw=0.5)
+        ax.axhline(-0.05, color='r', linestyle='--', lw=0.5)
+        ax.set_xlabel('Lag')
+        ax.set_ylabel('ACF')
+        ax.set_title(f'Autocorrelation: {name}')
+    
+    plt.tight_layout()
+    
+    if output_file:
+        plt.savefig(output_file, dpi=150, bbox_inches='tight')
+        print(f"Saved diagnostic plots to {output_file}")
+    
+    plt.show()
+
+def check_convergence(
+    samples: np.ndarray,
+    chain: np.ndarray,
+    param_names: List[str]
+) -> Tuple[bool, dict]:
+    """
+    Check if MCMC has converged.
+    
+    Parameters
+    ----------
+    samples : array
+        Flattened samples
+    chain : array
+        Full chain (n_walkers, n_steps, n_params)
+    param_names : list
+        Parameter names
+    
+    Returns
+    -------
+    converged : bool
+        True if all diagnostics pass
+    diagnostics : dict
+        Diagnostic values for each parameter
+    """
+    n_params = len(param_names)
+    diagnostics = {}
+    all_passed = True
+    
+    for i, name in enumerate(param_names):
+        # R-hat (using walkers as chains)
+        walker_chains = chain[:, :, i]  # (n_walkers, n_steps)
+        rhat = compute_rhat(walker_chains)
+        
+        # ESS
+        ess = compute_ess(samples[:, i])
+        
+        # Check criteria
+        rhat_ok = rhat < 1.01
+        ess_ok = ess > 400
+        
+        diagnostics[name] = {
+            'rhat': rhat,
+            'ess': ess,
+            'rhat_ok': rhat_ok,
+            'ess_ok': ess_ok
+        }
+        
+        if not (rhat_ok and ess_ok):
+            all_passed = False
+    
+    return all_passed, diagnostics
+```
+
+---
+
+# PART 8: POSTERIOR ANALYSIS AND VISUALIZATION
+
+## 8.1 Posterior Summaries
+
+```python
+#!/usr/bin/env python3
+"""
+analyze_posterior.py - Posterior analysis and visualization
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+from scipy import stats
+import corner
+from typing import Dict, List, Tuple
+
+def compute_posterior_summary(
+    samples: np.ndarray,
+    param_names: List[str],
+    credible_interval: float = 0.95
+) -> Dict:
+    """
+    Compute posterior summary statistics.
+    
+    Parameters
+    ----------
+    samples : array
+        Posterior samples, shape (n_samples, n_params)
+    param_names : list
+        Parameter names
+    credible_interval : float
+        Credible interval width (e.g., 0.95 for 95%)
+    
+    Returns
+    -------
+    dict
+        Summary statistics for each parameter
+    """
+    alpha = 1 - credible_interval
+    q_low = alpha / 2 * 100
+    q_high = (1 - alpha / 2) * 100
+    
+    summary = {}
+    
+    for i, name in enumerate(param_names):
+        x = samples[:, i]
+        
+        summary[name] = {
+            'mean': np.mean(x),
+            'std': np.std(x),
+            'median': np.median(x),
+            'mode': stats.mode(np.round(x, 2), keepdims=False).mode,
+            f'ci_{int(credible_interval*100)}_low': np.percentile(x, q_low),
+            f'ci_{int(credible_interval*100)}_high': np.percentile(x, q_high),
+            'q16': np.percentile(x, 16),
+            'q84': np.percentile(x, 84)
+        }
+    
+    return summary
+
+def plot_corner(
+    samples: np.ndarray,
+    param_names: List[str],
+    truths: List[float] = None,
+    output_file: str = None
+):
+    """
+    Create corner plot of posterior.
+    
+    Parameters
+    ----------
+    samples : array
+        Posterior samples
+    param_names : list
+        Parameter names
+    truths : list, optional
+        True values (if known) to mark on plot
+    output_file : str
+        Where to save figure
+    """
+    fig = corner.corner(
+        samples,
+        labels=param_names,
+        truths=truths,
+        quantiles=[0.16, 0.5, 0.84],
+        show_titles=True,
+        title_kwargs={"fontsize": 10},
+        smooth=1.0,
+        smooth1d=1.0
+    )
+    
+    if output_file:
+        fig.savefig(output_file, dpi=150, bbox_inches='tight')
+        print(f"Saved corner plot to {output_file}")
+    
+    plt.show()
+
+def plot_crater_location_posterior(
+    samples: np.ndarray,
+    lat_idx: int,
+    lon_idx: int,
+    output_file: str = None
+):
+    """
+    Plot posterior probability map for crater location.
+    
+    Parameters
+    ----------
+    samples : array
+        Posterior samples
+    lat_idx, lon_idx : int
+        Column indices for latitude and longitude
+    output_file : str
+        Where to save figure
+    """
+    lats = samples[:, lat_idx]
+    lons = samples[:, lon_idx]
+    
+    # Create figure with map projection
+    fig = plt.figure(figsize=(12, 10))
+    ax = fig.add_subplot(111, projection=ccrs.PlateCarree())
+    
+    # Set map extent (Southeast Asia)
+    ax.set_extent([90, 130, 0, 35], crs=ccrs.PlateCarree())
+    
+    # Add map features
+    ax.add_feature(cfeature.LAND, facecolor='lightgray')
+    ax.add_feature(cfeature.OCEAN, facecolor='lightblue')
+    ax.add_feature(cfeature.COASTLINE, linewidth=0.5)
+    ax.add_feature(cfeature.BORDERS, linewidth=0.3, linestyle=':')
+    ax.gridlines(draw_labels=True, linewidth=0.3, alpha=0.5)
+    
+    # Plot posterior density
+    # Use 2D histogram
+    H, xedges, yedges = np.histogram2d(
+        lons, lats, bins=50,
+        range=[[90, 130], [0, 35]]
+    )
+    
+    # Convert to probability density
+    H = H / np.sum(H)
+    
+    # Find contour levels for credible regions
+    H_sorted = np.sort(H.ravel())[::-1]
+    H_cumsum = np.cumsum(H_sorted)
+    
+    levels = []
+    for ci in [0.95, 0.68, 0.50]:
+        idx = np.searchsorted(H_cumsum, ci)
+        if idx < len(H_sorted):
+            levels.append(H_sorted[idx])
+    levels = sorted(levels)
+    
+    # Plot filled contours
+    X, Y = np.meshgrid(
+        (xedges[:-1] + xedges[1:]) / 2,
+        (yedges[:-1] + yedges[1:]) / 2
+    )
+    
+    cf = ax.contourf(
+        X, Y, H.T, levels=20,
+        cmap='YlOrRd', alpha=0.7,
+        transform=ccrs.PlateCarree()
+    )
+    
+    # Plot contour lines for credible regions
+    cs = ax.contour(
+        X, Y, H.T, levels=levels,
+        colors=['darkred', 'red', 'orange'],
+        linewidths=[2, 1.5, 1],
+        transform=ccrs.PlateCarree()
+    )
+    
+    # Add colorbar
+    cbar = plt.colorbar(cf, ax=ax, shrink=0.7, label='Posterior probability density')
+    
+    # Mark candidate locations
+    candidates = {
+        'Bolaven Plateau': (15.5, 106.5),
+        'Gulf of Tonkin': (19.5, 108.0),
+    }
+    
+    for name, (lat, lon) in candidates.items():
+        ax.plot(lon, lat, 'k^', markersize=10, transform=ccrs.PlateCarree())
+        ax.text(lon + 0.5, lat + 0.5, name, fontsize=9,
+                transform=ccrs.PlateCarree())
+    
+    # Mark maximum a posteriori (MAP) estimate
+    kde = stats.gaussian_kde(np.vstack([lons, lats]))
+    lon_grid = np.linspace(90, 130, 200)
+    lat_grid = np.linspace(0, 35, 175)
+    LON, LAT = np.meshgrid(lon_grid, lat_grid)
+    Z = kde(np.vstack([LON.ravel(), LAT.ravel()])).reshape(LON.shape)
+    
+    max_idx = np.unravel_index(np.argmax(Z), Z.shape)
+    map_lat, map_lon = lat_grid[max_idx[0]], lon_grid[max_idx[1]]
+    
+    ax.plot(map_lon, map_lat, 'w*', markersize=15, 
+            markeredgecolor='k', markeredgewidth=1,
+            transform=ccrs.PlateCarree(), label='MAP estimate')
+    
+    # Legend for credible regions
+    from matplotlib.lines import Line2D
+    legend_elements = [
+        Line2D([0], [0], color='orange', lw=1, label='50% credible'),
+        Line2D([0], [0], color='red', lw=1.5, label='68% credible'),
+        Line2D([0], [0], color='darkred', lw=2, label='95% credible'),
+        Line2D([0], [0], marker='*', color='w', markeredgecolor='k',
+               markersize=12, lw=0, label='MAP estimate'),
+        Line2D([0], [0], marker='^', color='k', lw=0, 
+               markersize=8, label='Candidate sites')
+    ]
+    ax.legend(handles=legend_elements, loc='lower right')
+    
+    ax.set_title('Posterior Probability Distribution for Crater Location', fontsize=14)
+    
+    if output_file:
+        plt.savefig(output_file, dpi=200, bbox_inches='tight')
+        print(f"Saved location map to {output_file}")
+    
+    plt.show()
+    
+    return map_lat, map_lon
+
+def compute_hypothesis_probabilities(
+    samples: np.ndarray,
+    lat_idx: int,
+    lon_idx: int,
+    hypotheses: Dict[str, Tuple[float, float, float]]
+) -> Dict[str, float]:
+    """
+    Compute posterior probability that crater is within specified regions.
+    
+    Parameters
+    ----------
+    samples : array
+        Posterior samples
+    lat_idx, lon_idx : int
+        Column indices for latitude and longitude
+    hypotheses : dict
+        {name: (center_lat, center_lon, radius_km)}
+    
+    Returns
+    -------
+    dict
+        {name: probability}
+    """
+    from forward_model import haversine_distance
+    
+    lats = samples[:, lat_idx]
+    lons = samples[:, lon_idx]
+    n_samples = len(lats)
+    
+    probabilities = {}
+    
+    for name, (center_lat, center_lon, radius) in hypotheses.items():
+        # Calculate distance from each sample to hypothesis center
+        distances = np.array([
+            haversine_distance(lat, lon, center_lat, center_lon)
+            for lat, lon in zip(lats, lons)
+        ])
+        
+        # Fraction of samples within radius
+        prob = np.sum(distances <= radius) / n_samples
+        probabilities[name] = prob
+    
+    return probabilities
+```
+
+## 8.2 Posterior Predictive Checks
+
+```python
+def posterior_predictive_check(
+    samples: np.ndarray,
+    param_names: List[str],
+    forward_model,
+    data: dict,
+    n_posterior_samples: int = 100,
+    output_file: str = None
+):
+    """
+    Perform posterior predictive check.
+    
+    Compare observed data to predictions from posterior samples
+    to assess model fit.
+    
+    Parameters
+    ----------
+    samples : array
+        Posterior samples
+    param_names : list
+        Parameter names
+    forward_model : UnifiedForwardModel
+        Forward model
+    data : dict
+        Observed data
+    n_posterior_samples : int
+        Number of posterior samples to use
+    output_file : str
+        Where to save figure
+    """
+    # Select random posterior samples
+    idx = np.random.choice(len(samples), n_posterior_samples, replace=False)
+    
+    # Generate predictions for each sample
+    predictions_list = []
+    for i in idx:
+        params = {name: samples[i, j] for j, name in enumerate(param_names)}
+        pred = forward_model.predict_all(params, data)
+        predictions_list.append(pred)
+    
+    # Plot comparison for each dataset
+    n_datasets = len([k for k in data.keys() if k != 'coords'])
+    fig, axes = plt.subplots(1, n_datasets, figsize=(5*n_datasets, 5))
+    if n_datasets == 1:
+        axes = [axes]
+    
+    plot_idx = 0
+    
+    if 'microtektites' in data:
+        ax = axes[plot_idx]
+        observed = data['microtektites']['concentration']
+        
+        # Stack predictions
+        preds = np.array([p['microtektites'] for p in predictions_list])
+        pred_median = np.median(preds, axis=0)
+        pred_low = np.percentile(preds, 16, axis=0)
+        pred_high = np.percentile(preds, 84, axis=0)
+        
+        # Plot
+        ax.errorbar(
+            observed, pred_median,
+            yerr=[pred_median - pred_low, pred_high - pred_median],
+            fmt='o', alpha=0.5, markersize=4
+        )
+        
+        # 1:1 line
+        lims = [min(observed.min(), pred_median.min()),
+                max(observed.max(), pred_median.max())]
+        ax.plot(lims, lims, 'k--', lw=1, label='1:1')
+        
+        ax.set_xlabel('Observed concentration')
+        ax.set_ylabel('Predicted concentration')
+        ax.set_title('Microtektites')
+        ax.set_xscale('log')
+        ax.set_yscale('log')
+        ax.legend()
+        
+        plot_idx += 1
+    
+    # Similar plots for other datasets...
+    
+    plt.tight_layout()
+    
+    if output_file:
+        plt.savefig(output_file, dpi=150, bbox_inches='tight')
+    
+    plt.show()
+```
+
+---
+
+# PART 9: POTENTIAL PITFALLS AND SOLUTIONS
+
+## 9.1 Data-Related Pitfalls
+
+### 9.1.1 Incomplete or Biased Data Coverage
+
+**Problem**: Marine core distribution is non-uniform; most cores are from accessible shipping lanes. This creates spatial bias.
+
+**Detection**: Plot data locations on a map; look for gaps and clusters.
+
+**Solutions**:
+1. **Explicit modeling**: Include a "sampling probability" term in the likelihood that accounts for where we could have sampled
+2. **Down-weighting clusters**: Reduce weight of densely sampled regions
+3. **Sensitivity analysis**: Run with subsets of data to check robustness
+
+**Implementation**:
+```python
+def calculate_spatial_weights(lats, lons, bandwidth=5.0):
+    """
+    Calculate weights to compensate for non-uniform sampling.
+    
+    Points in dense clusters get lower weights.
+    """
+    from scipy.spatial.distance import cdist
+    
+    coords = np.column_stack([lats, lons])
+    
+    # Pairwise distances
+    D = cdist(coords, coords)
+    
+    # Kernel density estimate at each point
+    K = np.exp(-D**2 / (2 * bandwidth**2))
+    density = np.sum(K, axis=1)
+    
+    # Weight inversely proportional to density
+    weights = 1.0 / density
+    weights = weights / np.sum(weights) * len(weights)  # Normalize
+    
+    return weights
+```
+
+### 9.1.2 Measurement Error Underestimation
+
+**Problem**: Reported errors often underestimate true uncertainty (e.g., don't include systematic errors).
+
+**Detection**: Reduced chi-squared >> 1 indicates underestimated errors.
+
+**Solutions**:
+1. **Error inflation**: Add an "intrinsic scatter" parameter
+2. **Hierarchical modeling**: Learn error scale from data
+
+**Implementation**:
+```python
+# Add intrinsic scatter parameter
+log_sigma_extra = pm.Normal('log_sigma_extra', mu=0, sigma=1)
+sigma_total = pm.math.sqrt(sigma_measured**2 + pm.math.exp(2*log_sigma_extra))
+```
+
+### 9.1.3 Outliers
+
+**Problem**: Some data points may be misidentified, contaminated, or affected by local processes not in the model.
+
+**Detection**: Points with very low likelihood under the fitted model.
+
+**Solutions**:
+1. **Robust likelihood**: Use Student-t distribution instead of Gaussian
+2. **Mixture model**: Include an outlier component
+3. **Manual exclusion**: Identify and justify removing obvious outliers
+
+**Implementation**:
+```python
+# Student-t likelihood (robust to outliers)
+nu = pm.Exponential('nu', 1/30) + 1  # Degrees of freedom (>1)
+likelihood = pm.StudentT('obs', nu=nu, mu=predicted, sigma=sigma, observed=observed)
+```
+
+## 9.2 Model-Related Pitfalls
+
+### 9.2.1 Forward Model Misspecification
+
+**Problem**: The forward model may not capture all relevant physics.
+
+**Detection**: 
+- Systematic residuals (e.g., model underpredicts at large distances)
+- Poor posterior predictive checks
+
+**Solutions**:
+1. **Model expansion**: Add terms to capture missing physics
+2. **Gaussian process**: Add a GP to capture unmodeled variations
+3. **Model comparison**: Test alternative forward models
+
+### 9.2.2 Prior Sensitivity
+
+**Problem**: Results may depend strongly on prior choices.
+
+**Detection**: Run with different priors and compare posteriors.
+
+**Solutions**:
+1. **Sensitivity analysis**: Systematically vary priors
+2. **Weakly informative priors**: Use priors that are broad but proper
+3. **Prior predictive checks**: Verify priors generate reasonable data
+
+**Implementation**:
+```python
+def prior_sensitivity_analysis(
+    base_priors: dict,
+    variations: List[dict],
+    run_inference_func
+) -> List[dict]:
+    """
+    Run inference with different prior settings.
+    
+    Parameters
+    ----------
+    base_priors : dict
+        Baseline prior parameters
+    variations : list
+        List of prior modifications to test
+    run_inference_func : callable
+        Function that runs inference given priors
+    
+    Returns
+    -------
+    list
+        Results for each prior configuration
+    """
+    results = []
+    
+    # Baseline
+    results.append({
+        'name': 'baseline',
+        'priors': base_priors,
+        'posterior': run_inference_func(base_priors)
+    })
+    
+    # Variations
+    for var in variations:
+        modified_priors = {**base_priors, **var['changes']}
+        results.append({
+            'name': var['name'],
+            'priors': modified_priors,
+            'posterior': run_inference_func(modified_priors)
+        })
+    
+    return results
+```
+
+### 9.2.3 Multimodality
+
+**Problem**: Posterior may have multiple modes (e.g., if Gulf of Tonkin and Bolaven are both plausible).
+
+**Detection**:
+- Trace plots show chains jumping between values
+- Corner plots show multiple peaks
+
+**Solutions**:
+1. **Multiple chains**: Start from different initial positions
+2. **Parallel tempering**: Use tempered chains to explore modes
+3. **Nested sampling**: Naturally handles multimodality
+4. **Explicit enumeration**: If discrete hypotheses, compute probability of each
+
+**Implementation using nested sampling**:
+```python
+import dynesty
+
+def run_nested_sampling(log_likelihood, prior_transform, ndim, nlive=500):
+    """
+    Run nested sampling for robust multimodal exploration.
+    
+    Parameters
+    ----------
+    log_likelihood : callable
+        Log-likelihood function
+    prior_transform : callable
+        Transforms unit cube to prior space
+    ndim : int
+        Number of dimensions
+    nlive : int
+        Number of live points
+    
+    Returns
+    -------
+    results : dict
+        Nested sampling results including evidence
+    """
+    sampler = dynesty.NestedSampler(
+        log_likelihood,
+        prior_transform,
+        ndim,
+        nlive=nlive,
+        bound='multi',  # Use multiple ellipsoids for multimodal
+        sample='auto'
+    )
+    
+    sampler.run_nested(dlogz=0.01)
+    
+    results = sampler.results
+    
+    # Extract posterior samples
+    weights = np.exp(results.logwt - results.logz[-1])
+    samples = dynesty.utils.resample_equal(results.samples, weights)
+    
+    # Log-evidence
+    log_evidence = results.logz[-1]
+    log_evidence_err = results.logzerr[-1]
+    
+    return {
+        'samples': samples,
+        'log_evidence': log_evidence,
+        'log_evidence_err': log_evidence_err,
+        'full_results': results
+    }
+```
+
+## 9.3 Computational Pitfalls
+
+### 9.3.1 Slow Convergence
+
+**Problem**: MCMC takes too long to converge.
+
+**Detection**: 
+- R-hat > 1.01 after many iterations
+- ESS growing slowly
+
+**Solutions**:
+1. **Reparameterization**: Transform parameters to reduce correlations
+2. **Better sampler**: Switch from Metropolis to NUTS/HMC
+3. **Initialization**: Start closer to high-probability region
+4. **Thinning**: Reduce autocorrelation by keeping every Nth sample
+
+### 9.3.2 Numerical Instabilities
+
+**Problem**: Log-likelihood returns -inf or NaN.
+
+**Detection**: MCMC gets stuck or crashes.
+
+**Solutions**:
+1. **Bounds checking**: Ensure all parameters are in valid range before computing
+2. **Numerical safeguards**: Use `np.log(max(x, 1e-300))` instead of `np.log(x)`
+3. **Gradient clipping**: For gradient-based samplers
+
+**Implementation**:
+```python
+def safe_log_likelihood(params, data, forward_model):
+    """Log-likelihood with numerical safeguards."""
+    try:
+        # Check parameter bounds
+        if params['crater_diameter'] < 1:
+            return -np.inf
+        
+        # Compute predictions
+        predictions = forward_model.predict_all(params, data)
+        
+        # Check for invalid predictions
+        if np.any(np.isnan(predictions['microtektites'])):
+            return -np.inf
+        
+        # Compute likelihood with safeguards
+        log_pred = np.log(np.maximum(predictions['microtektites'], 1e-300))
+        log_obs = np.log(np.maximum(data['microtektites']['concentration'], 1e-300))
+        
+        # ... rest of likelihood calculation
+        
+    except Exception as e:
+        logging.warning(f"Likelihood evaluation failed: {e}")
+        return -np.inf
+```
+
+### 9.3.3 Memory Issues
+
+**Problem**: Large number of samples exhausts memory.
+
+**Solutions**:
+1. **Thinning**: Keep every Nth sample
+2. **Streaming**: Write samples to disk periodically
+3. **Chunked processing**: Process samples in batches
+
+---
+
+# PART 10: COMPLETE WORKFLOW
+
+## 10.1 Step-by-Step Execution
+
+```python
+#!/usr/bin/env python3
+"""
+main.py - Complete Bayesian inversion workflow
+
+This script executes the full analysis pipeline.
+"""
+
+import numpy as np
+from pathlib import Path
+import logging
+import yaml
+
+# Import project modules
+from data_compilation import create_unified_database
+from forward_model import UnifiedForwardModel
+from likelihood import CombinedLikelihood
+from priors import Priors
+from mcmc_runner import Posterior, run_mcmc
+from diagnostics import check_convergence, plot_diagnostics
+from analysis import (
+    compute_posterior_summary,
+    plot_corner,
+    plot_crater_location_posterior,
+    compute_hypothesis_probabilities,
+    posterior_predictive_check
+)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+def main():
+    """Execute complete Bayesian inversion workflow."""
+    
+    # ================================================================
+    # CONFIGURATION
+    # ================================================================
+    
+    config = {
+        'data_file': Path('data/processed/tektite_database.hdf5'),
+        'output_dir': Path('results'),
+        'n_walkers': 64,
+        'n_steps': 10000,
+        'n_burnin': 2000,
+        'random_seed': 42
+    }
+    
+    config['output_dir'].mkdir(parents=True, exist_ok=True)
+    np.random.seed(config['random_seed'])
+    
+    # Parameter names (order matters for array indexing)
+    param_names = [
+        'crater_lat',
+        'crater_lon', 
+        'crater_diameter',
+        'impact_angle',
+        'impact_azimuth',
+        'depth_factor',
+        'log_C0'
+    ]
+    
+    # Parameter ranges for initialization
+    param_ranges = {
+        'crater_lat': (10, 25),
+        'crater_lon': (100, 115),
+        'crater_diameter': (15, 50),
+        'impact_angle': (5, 30),
+        'impact_azimuth': (290, 350),
+        'depth_factor': (0.08, 0.2),
+        'log_C0': (-2, 2)
+    }
+    
+    # ================================================================
+    # STEP 1: DATA COMPILATION
+    # ================================================================
+    
+    logger.info("Step 1: Compiling data...")
+    
+    if not config['data_file'].exists():
+        create_unified_database(config['data_file'])
+    
+    # Load data
+    import h5py
+    data = {}
+    with h5py.File(config['data_file'], 'r') as f:
+        for key in f.keys():
+            data[key] = {
+                k: np.array(v) for k, v in f[key].items()
+            }
+    
+    logger.info(f"  Loaded {len(data)} datasets")
+    
+    # ================================================================
+    # STEP 2: BUILD MODEL COMPONENTS
+    # ================================================================
+    
+    logger.info("Step 2: Building model components...")
+    
+    # Forward model
+    forward_model = UnifiedForwardModel()
+    
+    # Likelihood
+    likelihood = CombinedLikelihood(forward_model, data)
+    
+    # Priors
+    prior = Priors()
+    
+    # Posterior
+    posterior = Posterior(likelihood, prior, param_names)
+    
+    logger.info("  Model components ready")
+    
+    # ================================================================
+    # STEP 3: RUN MCMC
+    # ================================================================
+    
+    logger.info("Step 3: Running MCMC...")
+    
+    samples, sampler = run_mcmc(
+        posterior=posterior,
+        n_walkers=config['n_walkers'],
+        n_steps=config['n_steps'],
+        n_burnin=config['n_burnin'],
+        param_ranges=param_ranges,
+        output_file=config['output_dir'] / 'mcmc_results.hdf5'
+    )
+    
+    # ================================================================
+    # STEP 4: CHECK CONVERGENCE
+    # ================================================================
+    
+    logger.info("Step 4: Checking convergence...")
+    
+    chain = sampler.get_chain()  # (n_walkers, n_steps, n_params)
+    
+    converged, diagnostics = check_convergence(samples, chain, param_names)
+    
+    if not converged:
+        logger.warning("MCMC may not have converged! Check diagnostics.")
+    else:
+        logger.info("  Convergence diagnostics passed")
+    
+    # Save diagnostics
+    with open(config['output_dir'] / 'diagnostics.yaml', 'w') as f:
+        yaml.dump(diagnostics, f)
+    
+    # Plot diagnostics
+    plot_diagnostics(
+        samples, param_names, chain,
+        output_file=str(config['output_dir'] / 'diagnostic_plots.png')
+    )
+    
+    # ================================================================
+    # STEP 5: ANALYZE POSTERIOR
+    # ================================================================
+    
+    logger.info("Step 5: Analyzing posterior...")
+    
+    # Summary statistics
+    summary = compute_posterior_summary(samples, param_names)
+    
+    print("\nPosterior Summary:")
+    print("=" * 60)
+    for name, stats in summary.items():
+        print(f"{name}:")
+        print(f"  Median: {stats['median']:.2f}")
+        print(f"  68% CI: [{stats['q16']:.2f}, {stats['q84']:.2f}]")
+        print(f"  95% CI: [{stats['ci_95_low']:.2f}, {stats['ci_95_high']:.2f}]")
+    
+    # Save summary
+    with open(config['output_dir'] / 'posterior_summary.yaml', 'w') as f:
+        yaml.dump(summary, f)
+    
+    # Corner plot
+    plot_corner(
+        samples, param_names,
+        output_file=str(config['output_dir'] / 'corner_plot.png')
+    )
+    
+    # Location map
+    lat_idx = param_names.index('crater_lat')
+    lon_idx = param_names.index('crater_lon')
+    
+    map_lat, map_lon = plot_crater_location_posterior(
+        samples, lat_idx, lon_idx,
+        output_file=str(config['output_dir'] / 'location_posterior.png')
+    )
+    
+    print(f"\nMAP estimate: {map_lat:.2f}°N, {map_lon:.2f}°E")
+    
+    # ================================================================
+    # STEP 6: HYPOTHESIS TESTING
+    # ================================================================
+    
+    logger.info("Step 6: Computing hypothesis probabilities...")
+    
+    hypotheses = {
+        'Bolaven Plateau': (15.5, 106.5, 100),  # (lat, lon, radius_km)
+        'Gulf of Tonkin': (19.5, 108.0, 150),
+        'Badain Jaran': (40.0, 100.0, 200),
+    }
+    
+    probs = compute_hypothesis_probabilities(
+        samples, lat_idx, lon_idx, hypotheses
+    )
+    
+    print("\nHypothesis Probabilities:")
+    print("=" * 60)
+    for name, prob in probs.items():
+        print(f"  {name}: {prob:.1%}")
+    
+    # ================================================================
+    # STEP 7: POSTERIOR PREDICTIVE CHECK
+    # ================================================================
+    
+    logger.info("Step 7: Posterior predictive check...")
+    
+    posterior_predictive_check(
+        samples, param_names, forward_model, data,
+        output_file=str(config['output_dir'] / 'ppc_plot.png')
+    )
+    
+    # ================================================================
+    # DONE
+    # ================================================================
+    
+    logger.info("Analysis complete!")
+    logger.info(f"Results saved to {config['output_dir']}")
+
+if __name__ == '__main__':
+    main()
+```
+
+## 10.2 Directory Structure
+
+```
+project_g/
+├── data/
+│   ├── raw/                      # Original data files
+│   │   ├── glass_pizzuto_1994.csv
+│   │   ├── prasad_2007.csv
+│   │   ├── ma_2004_be10.csv
+│   │   └── ...
+│   └── processed/
+│       └── tektite_database.hdf5  # Compiled database
+├── src/
+│   ├── __init__.py
+│   ├── data_compilation.py       # Data loading and preprocessing
+│   ├── forward_model.py          # Forward model components
+│   ├── likelihood.py             # Likelihood functions
+│   ├── priors.py                 # Prior distributions
+│   ├── mcmc_runner.py            # MCMC execution
+│   ├── diagnostics.py            # Convergence diagnostics
+│   └── analysis.py               # Posterior analysis
+├── notebooks/
+│   ├── 01_data_exploration.ipynb
+│   ├── 02_forward_model_testing.ipynb
+│   ├── 03_prior_predictive_check.ipynb
+│   └── 04_results_visualization.ipynb
+├── results/
+│   ├── mcmc_results.hdf5         # Raw MCMC output
+│   ├── posterior_summary.yaml     # Summary statistics
+│   ├── diagnostics.yaml          # Convergence diagnostics
+│   ├── corner_plot.png
+│   ├── location_posterior.png
+│   └── ppc_plot.png
+├── tests/
+│   ├── test_forward_model.py
+│   ├── test_likelihood.py
+│   └── test_geometry.py
+├── main.py                       # Complete workflow
+├── requirements.txt
+└── README.md
+```
+
+## 10.3 Requirements File
+
+```
+# requirements.txt
+numpy>=1.21
+scipy>=1.7
+matplotlib>=3.5
+h5py>=3.6
+pandas>=1.4
+emcee>=3.1
+pymc>=5.0
+arviz>=0.12
+corner>=2.2
+cartopy>=0.20
+dynesty>=2.0
+pyyaml>=6.0
+tqdm>=4.62
+pytest>=7.0
+jupyter>=1.0
+```
+
+---
+
+# PART 11: SUCCESS CRITERIA AND VALIDATION
+
+## 11.1 Quantitative Success Metrics
+
+| Metric | Target | How to Measure |
+|--------|--------|----------------|
+| Convergence: R-hat | < 1.01 for all parameters | `arviz.rhat()` |
+| Convergence: ESS | > 1000 for all parameters | `arviz.ess()` |
+| 95% credible region size | < 500 km diameter | Area of location posterior |
+| Posterior predictive p-value | 0.05 - 0.95 | Fraction of data within prediction intervals |
+| Hypothesis discrimination | Bolaven probability > 70% or clear winner | `compute_hypothesis_probabilities()` |
+
+## 11.2 Qualitative Validation
+
+1. **Physical plausibility**: 
+   - Crater location should be on land or continental shelf
+   - Impact angle should be consistent with strewn field asymmetry
+   - Crater size should be consistent with observed tektite mass
+
+2. **Consistency with prior work**:
+   - Location should overlap with previous regression estimates
+   - Should not strongly contradict well-established constraints
+
+3. **Robustness**:
+   - Results stable to prior variations
+   - Results stable to data subset removal
+
+---
+
+# APPENDIX A: MATHEMATICAL DERIVATIONS
+
+## A.1 Spherical Geometry Formulas
+
+### Great Circle Distance (Haversine)
+
+For points $(\phi_1, \lambda_1)$ and $(\phi_2, \lambda_2)$:
+
+$$a = \sin^2\left(\frac{\phi_2-\phi_1}{2}\right) + \cos\phi_1 \cos\phi_2 \sin^2\left(\frac{\lambda_2-\lambda_1}{2}\right)$$
+
+$$c = 2 \arctan2\left(\sqrt{a}, \sqrt{1-a}\right)$$
+
+$$d = R \cdot c$$
+
+### Initial Bearing
+
+$$\theta = \arctan2\left(\sin(\lambda_2-\lambda_1)\cos\phi_2, \cos\phi_1\sin\phi_2 - \sin\phi_1\cos\phi_2\cos(\lambda_2-\lambda_1)\right)$$
+
+## A.2 Von Mises Distribution
+
+The von Mises distribution is the circular analog of the Gaussian:
+
+$$f(\theta; \mu, \kappa) = \frac{e^{\kappa\cos(\theta-\mu)}}{2\pi I_0(\kappa)}$$
+
+Where $I_0(\kappa)$ is the modified Bessel function of order 0.
+
+Properties:
+- $\mu$ = mean direction
+- $\kappa$ = concentration (like inverse variance; $\kappa=0$ is uniform)
+- As $\kappa \to \infty$, approaches Gaussian with $\sigma = 1/\sqrt{\kappa}$
+
+## A.3 Crater Scaling Relations
+
+### Pi-Scaling for Crater Diameter
+
+$$D = 1.16 \left(\frac{\rho_i}{\rho_t}\right)^{1/3} D_i^{0.78} v_i^{0.44} g^{-0.22}$$
+
+Where:
+- $D$ = final crater diameter
+- $D_i$ = impactor diameter
+- $v_i$ = impact velocity
+- $g$ = surface gravity
+- $\rho_i, \rho_t$ = impactor and target densities
+
+### Transient-to-Final Crater Ratio
+
+For simple craters: $D_{final} \approx 1.25 D_{transient}$
+
+For complex craters: $D_{final} \approx 1.17 D_{transient}^{1.13}$ (normalized to 1 km)
+
+---
+
+# APPENDIX B: DATA SOURCES
+
+## B.1 Primary Literature References
+
+1. **Glass, B.P. and Pizzuto, J.E. (1994)** Geographic variation in Australasian microtektite concentrations: Implications concerning the location and size of the source crater. *Journal of Geophysical Research* 99: 19075-19081.
+
+2. **Prasad, M.S., Mahale, V.P., and Kodagali, V.N. (2007)** New sites of Australasian microtektite in the Central Indian Ocean: Implications for the location and size of source crater. *Journal of Geophysical Research* 112: E06007.
+
+3. **Ma, P., et al. (2004)** Beryllium-10 in Australasian tektites: Constraints on the location of the source crater. *Geochimica et Cosmochimica Acta* 68: 3883-3896.
+
+4. **Koeberl, C. (1992)** Geochemistry and origin of Muong Nong-type tektites. *Geochimica et Cosmochimica Acta* 56: 1033-1064.
+
+## B.2 Data Access
+
+Most data must be digitized from publications or obtained from authors. Some compilations exist:
+- Meteoritical Bulletin Database (limited tektite data)
+- PANGAEA (some marine core data)
+
+---
+
+*Document version: 1.0*
+*Last updated: [Current Date]*
+*Prepared for implementation in Claude Code/Cursor environment*
